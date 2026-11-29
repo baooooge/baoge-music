@@ -14,13 +14,6 @@ LAVALINK_EQ_PRESETS: Dict[str, List[Dict[str, Any]]] = {
         {"band": 2, "gain": 0.16},
         {"band": 3, "gain": 0.10},
     ],
-    "bass_extreme": [
-        {"band": 0, "gain": 0.38},
-        {"band": 1, "gain": 0.35},
-        {"band": 2, "gain": 0.28},
-        {"band": 3, "gain": 0.18},
-        {"band": 4, "gain": 0.08},
-    ],
     "vocal": [
         {"band": 0, "gain": -0.12},
         {"band": 1, "gain": -0.12},

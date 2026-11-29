@@ -5,7 +5,7 @@ import random
 import time
 import logging
 import hashlib
-from typing import Optional, Dict
+from typing import Optional, Dict, Any
 from collections import OrderedDict
 
 def _load_dotenv_early():
@@ -33,12 +33,14 @@ try:
 except ImportError:
     wavelink = None
 from core.resolver import UniversalResolver
-from core.player import GuildPlayer, QueuePaginator
+from core.player import GuildPlayer, QueuePaginator, EQ_LABELS
 from core.security import SecurityGateway
 from core.entitlement import EntitlementManager
 from core.voice_reaper import VoiceReaper
 from core.wavelink_node import WavelinkManager
 from core.audio_bridge import AudioBridge
+from core.command_i18n import CommandTranslator, T, get_localization_hash
+from core.stats import PlayStatsManager
 
 if os.name != "nt":
     try:
@@ -176,6 +178,7 @@ class LocalizationManager:
 i18n = LocalizationManager()
 
 GUILD_LOCALES_FILE = os.path.join("/app/data" if os.path.exists("/app/data") else "data", "guild_locales.json")
+GUILD_SETTINGS_FILE = os.path.join("/app/data" if os.path.exists("/app/data") else "data", "guild_settings.json")
 
 class MusicBot(commands.Bot):
     def __init__(self):
@@ -201,6 +204,7 @@ class MusicBot(commands.Bot):
         self.watcher_task = None
         self._initialized = False
         self.guild_locales = self._load_guild_locales()
+        self.guild_settings = self._load_guild_settings()
         self.i18n = i18n
         self._last_presence_text = ""
         self._last_presence_time = 0.0
@@ -215,6 +219,7 @@ class MusicBot(commands.Bot):
         )
         self.wavelink_manager = WavelinkManager(self)
         self.audio_bridge = AudioBridge()
+        self.play_stats = PlayStatsManager()
         self.tree.on_error = self.on_tree_error
         self._setup_resolver_alert(self.resolver)
 
@@ -224,17 +229,86 @@ class MusicBot(commands.Bot):
         try:
             with open(GUILD_LOCALES_FILE, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-            return {int(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+            if not isinstance(raw, dict):
+                return {}
+            parsed: Dict[int, str] = {}
+            for k, v in raw.items():
+                if not str(k).isdigit():
+                    continue
+                parsed[int(k)] = str(v)
+            return parsed
         except Exception:
             return {}
 
     def save_guild_locales(self):
         try:
             os.makedirs(os.path.dirname(GUILD_LOCALES_FILE), exist_ok=True)
-            with open(GUILD_LOCALES_FILE, "w", encoding="utf-8") as f:
-                json.dump({str(k): v for k, v in self.guild_locales.items()}, f, ensure_ascii=False)
+            tmp_path = f"{GUILD_LOCALES_FILE}.tmp"
+            payload = {str(k): v for k, v in self.guild_locales.items() if isinstance(k, int) and k > 0}
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp_path, GUILD_LOCALES_FILE)
         except Exception:
             pass
+
+    def _load_guild_settings(self) -> Dict[int, Dict[str, Any]]:
+        if not os.path.isfile(GUILD_SETTINGS_FILE):
+            return {}
+        try:
+            with open(GUILD_SETTINGS_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return {}
+            parsed: Dict[int, Dict[str, Any]] = {}
+            for k, v in raw.items():
+                if not isinstance(v, dict) or not str(k).isdigit():
+                    continue
+                gid = int(k)
+                entry: Dict[str, Any] = {}
+                if "volume" in v:
+                    try:
+                        entry["volume"] = max(0.01, min(2.0, round(float(v["volume"]), 2)))
+                    except (TypeError, ValueError):
+                        pass
+                if "autoplay" in v:
+                    entry["autoplay"] = bool(v["autoplay"])
+                if entry:
+                    parsed[gid] = entry
+            return parsed
+        except Exception:
+            return {}
+
+    def save_guild_settings(self):
+        try:
+            os.makedirs(os.path.dirname(GUILD_SETTINGS_FILE), exist_ok=True)
+            tmp_path = f"{GUILD_SETTINGS_FILE}.tmp"
+            payload = {str(k): v for k, v in self.guild_settings.items()}
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp_path, GUILD_SETTINGS_FILE)
+        except Exception:
+            pass
+
+    def get_guild_settings(self, guild_id: int) -> Dict[str, Any]:
+        return dict(self.guild_settings.get(guild_id, {}))
+
+    def update_guild_setting(self, guild_id: int, **kwargs):
+        if not isinstance(guild_id, int) or guild_id <= 0:
+            return
+        entry = self.guild_settings.setdefault(guild_id, {})
+        changed = False
+        if "volume" in kwargs and kwargs["volume"] is not None:
+            vol = max(0.01, min(2.0, round(float(kwargs["volume"]), 2)))
+            if entry.get("volume") != vol:
+                entry["volume"] = vol
+                changed = True
+        if "autoplay" in kwargs and kwargs["autoplay"] is not None:
+            ap = bool(kwargs["autoplay"])
+            if entry.get("autoplay") != ap:
+                entry["autoplay"] = ap
+                changed = True
+        if changed:
+            self.save_guild_settings()
 
     async def on_tree_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         orig = getattr(error, "original", error)
@@ -361,8 +435,37 @@ class MusicBot(commands.Bot):
                 print(f"[HotReload] Changed module(s) requiring Python restart (Lavalink stays running): {', '.join(sorted(set(restart_only)))}")
 
     async def setup_hook(self):
-        cmds = sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in self.tree.get_commands()])
-        curr_hash = hashlib.sha256("".join(cmds).encode()).hexdigest()
+        try:
+            loop = asyncio.get_running_loop()
+            prev_handler = loop.get_exception_handler()
+
+            def _proactor_safe_exception_handler(loop_obj, context):
+                exc = context.get("exception")
+                msg = str(context.get("message") or "")
+                handle_str = str(context.get("handle") or "")
+                if (
+                    isinstance(exc, ConnectionResetError)
+                    and getattr(exc, "winerror", None) == 10054
+                    and ("_ProactorBasePipeTransport._call_connection_lost" in msg or "_ProactorBasePipeTransport._call_connection_lost" in handle_str)
+                ):
+                    return
+                if prev_handler is not None:
+                    prev_handler(loop_obj, context)
+                else:
+                    loop_obj.default_exception_handler(context)
+
+            loop.set_exception_handler(_proactor_safe_exception_handler)
+        except Exception:
+            pass
+        await self.tree.set_translator(CommandTranslator())
+        global_cmds = sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in self.tree.get_commands()])
+        guild_cmds = (
+            sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in self.tree.get_commands(guild=discord.Object(id=SUPPORT_GUILD_ID))])
+            if SUPPORT_GUILD_ID
+            else []
+        )
+        hash_payload = f"i18n_v4_eq4|{get_localization_hash()}|{''.join(global_cmds)}|{''.join(guild_cmds)}"
+        curr_hash = hashlib.sha256(hash_payload.encode("utf-8")).hexdigest()
         force_sync = os.getenv("FORCE_SYNC_COMMANDS", "0") == "1"
         prev_hash = ""
         if os.path.exists(COMMANDS_HASH_FILE):
@@ -375,6 +478,11 @@ class MusicBot(commands.Bot):
         if force_sync or curr_hash != prev_hash:
             try:
                 await self.tree.sync()
+                if SUPPORT_GUILD_ID:
+                    try:
+                        await self.tree.sync(guild=discord.Object(id=SUPPORT_GUILD_ID))
+                    except Exception as ge:
+                        print(f"Support guild command sync warning: {ge}")
                 with open(COMMANDS_HASH_FILE, "w", encoding="utf-8") as f:
                     f.write(curr_hash)
                 print("Global application commands synced successfully.")
@@ -395,23 +503,37 @@ class MusicBot(commands.Bot):
             print("Audio Backend: Standalone FFmpeg")
         self.entitlement_manager.start_reconciliation()
 
-    def get_guild_locale(self, guild: Optional[discord.Guild]) -> str:
-        if not guild:
+    @staticmethod
+    def _map_discord_locale(raw_loc: Optional[object]) -> Optional[str]:
+        if not raw_loc:
+            return None
+        val = getattr(raw_loc, "value", raw_loc)
+        clean = str(val).strip().replace("-", "_")
+        low = clean.lower()
+        if not low:
+            return None
+        if low in ("zh_tw", "zh_hk", "zh_mo") or "hant" in low:
             return "zh_TW"
-        if guild.id in self.guild_locales:
+        if low in ("zh_cn", "zh_sg") or "hans" in low:
+            return "zh_CN"
+        if low.startswith("zh"):
+            return "zh_TW"
+        if low.startswith("ja"):
+            return "ja_JP"
+        if low.startswith("en"):
+            return "en_US"
+        return None
+
+    def get_guild_locale(self, guild: Optional[discord.Guild], user_locale: Optional[object] = None) -> str:
+        if guild and guild.id in self.guild_locales:
             return self.guild_locales[guild.id]
-        if guild.preferred_locale:
-            clean_loc = str(guild.preferred_locale).replace("-", "_")
-            if clean_loc in self.i18n.translations:
-                return clean_loc
-            if "ja" in clean_loc.lower():
-                return "ja_JP"
-            if "cn" in clean_loc.lower() or "hans" in clean_loc.lower():
-                return "zh_CN"
-            if "zh" in clean_loc.lower() or "hant" in clean_loc.lower():
-                return "zh_TW"
-            if "en" in clean_loc.lower():
-                return "en_US"
+        mapped_user = self._map_discord_locale(user_locale)
+        if mapped_user:
+            return mapped_user
+        if guild and guild.preferred_locale:
+            mapped_guild = self._map_discord_locale(guild.preferred_locale)
+            if mapped_guild:
+                return mapped_guild
         return "zh_TW"
 
     def get_active_playing_count(self) -> int:
@@ -513,9 +635,9 @@ class MusicBot(commands.Bot):
                 dm_embed.add_field(name=self.i18n.get("DM_OFFICIAL_TITLE", loc), value=self.i18n.get("DM_OFFICIAL_VAL", loc), inline=False)
 
                 view = discord.ui.View()
-                view.add_item(discord.ui.Button(label="Discord Community", url=SUPPORT_INVITE_URL, style=discord.ButtonStyle.link))
-                view.add_item(discord.ui.Button(label="Official Website", url=OFFICIAL_WEBSITE_URL, style=discord.ButtonStyle.link))
-                view.add_item(discord.ui.Button(label="Donate / 贊助", url=DONATE_URL, style=discord.ButtonStyle.link))
+                view.add_item(discord.ui.Button(label=self.i18n.get("BTN_COMMUNITY", loc), url=SUPPORT_INVITE_URL, style=discord.ButtonStyle.link))
+                view.add_item(discord.ui.Button(label=self.i18n.get("BTN_WEBSITE", loc), url=OFFICIAL_WEBSITE_URL, style=discord.ButtonStyle.link))
+                view.add_item(discord.ui.Button(label=self.i18n.get("BTN_DONATE", loc), url=DONATE_URL, style=discord.ButtonStyle.link))
 
                 await target_user.send(embed=dm_embed, view=view)
             except Exception:
@@ -555,9 +677,9 @@ class MusicBot(commands.Bot):
         embed.set_footer(text=self.i18n.get("FOOTER_TEXT", loc, guild_id=guild.id))
 
         guild_view = discord.ui.View()
-        guild_view.add_item(discord.ui.Button(label="Discord Community", url=SUPPORT_INVITE_URL, style=discord.ButtonStyle.link))
-        guild_view.add_item(discord.ui.Button(label="Official Website", url=OFFICIAL_WEBSITE_URL, style=discord.ButtonStyle.link))
-        guild_view.add_item(discord.ui.Button(label="Donate / 贊助", url=DONATE_URL, style=discord.ButtonStyle.link))
+        guild_view.add_item(discord.ui.Button(label=self.i18n.get("BTN_COMMUNITY", loc), url=SUPPORT_INVITE_URL, style=discord.ButtonStyle.link))
+        guild_view.add_item(discord.ui.Button(label=self.i18n.get("BTN_WEBSITE", loc), url=OFFICIAL_WEBSITE_URL, style=discord.ButtonStyle.link))
+        guild_view.add_item(discord.ui.Button(label=self.i18n.get("BTN_DONATE", loc), url=DONATE_URL, style=discord.ButtonStyle.link))
 
         try:
             await target_channel.send(embed=embed, view=guild_view)
@@ -567,6 +689,8 @@ class MusicBot(commands.Bot):
     async def cleanup_duplicate_guild_commands(self, target_guilds=None) -> int:
         cleared = 0
         for g in (target_guilds if target_guilds is not None else list(self.guilds)):
+            if SUPPORT_GUILD_ID and g.id == SUPPORT_GUILD_ID:
+                continue
             try:
                 existing = await self.tree.fetch_commands(guild=g)
                 if existing:
@@ -716,7 +840,7 @@ async def global_command_rate_limit(interaction: discord.Interaction) -> bool:
         interaction.user.id, action_type="command", window=2.0
     )
     if not ok:
-        loc = bot.get_guild_locale(interaction.guild)
+        loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
         msg = bot.i18n.get("RATE_LIMITED", loc, time=f"{remaining:.1f}")
         await interaction.response.send_message(msg, ephemeral=True)
         return False
@@ -726,6 +850,8 @@ async def global_command_rate_limit(interaction: discord.Interaction) -> bool:
 @commands.is_owner()
 async def sync(ctx: commands.Context, scope: str = "guild"):
     status_msg = await ctx.send("Syncing commands and clearing duplicate guild commands...")
+    if bot.tree.translator is None:
+        await bot.tree.set_translator(CommandTranslator())
     if scope.lower() == "all":
         cleared = await bot.cleanup_duplicate_guild_commands()
     elif ctx.guild:
@@ -733,8 +859,19 @@ async def sync(ctx: commands.Context, scope: str = "guild"):
     else:
         cleared = 0
     global_synced = await bot.tree.sync()
-    cmds = sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in bot.tree.get_commands()])
-    curr_hash = hashlib.sha256("".join(cmds).encode()).hexdigest()
+    if SUPPORT_GUILD_ID:
+        try:
+            await bot.tree.sync(guild=discord.Object(id=SUPPORT_GUILD_ID))
+        except Exception:
+            pass
+    global_cmds = sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in bot.tree.get_commands()])
+    guild_cmds = (
+        sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in bot.tree.get_commands(guild=discord.Object(id=SUPPORT_GUILD_ID))])
+        if SUPPORT_GUILD_ID
+        else []
+    )
+    hash_payload = f"i18n_v4_eq4|{get_localization_hash()}|{''.join(global_cmds)}|{''.join(guild_cmds)}"
+    curr_hash = hashlib.sha256(hash_payload.encode("utf-8")).hexdigest()
     try:
         with open(COMMANDS_HASH_FILE, "w", encoding="utf-8") as f:
             f.write(curr_hash)
@@ -743,7 +880,9 @@ async def sync(ctx: commands.Context, scope: str = "guild"):
     await status_msg.edit(content=f"Synced {len(global_synced)} global commands; cleared duplicate guild commands in {cleared} guild(s).")
 
 def check_voice_control_permission(interaction: discord.Interaction, player: GuildPlayer) -> tuple[bool, Optional[str]]:
-    loc = bot.get_guild_locale(interaction.guild)
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    if interaction.guild_id not in bot.guild_locales:
+        player._detected_locale = loc
     if not player.voice_client or not player.voice_client.channel:
         return True, None
     vc = player.voice_client
@@ -770,8 +909,9 @@ async def play_autocomplete(interaction: discord.Interaction, current: str) -> l
     except Exception:
         return []
 
-@bot.tree.command(name="play", description="播放歌曲 / Play audio / 音楽を再生")
-@app_commands.describe(search="歌曲名稱或平台網址 / Track title or URL / 曲名またはURL")
+@bot.tree.command(name="play", description=T("Play a song or playlist from title or URL", "cmd_play"))
+@app_commands.guild_only()
+@app_commands.describe(search=T("Track title or supported URL (YouTube, Spotify, StreetVoice, etc.)", "arg_search"))
 @app_commands.autocomplete(search=play_autocomplete)
 async def play(interaction: discord.Interaction, search: str):
     try:
@@ -780,7 +920,7 @@ async def play(interaction: discord.Interaction, search: str):
         if getattr(ex, "code", None) in (10062, 40060):
             return
         raise
-    loc = bot.get_guild_locale(interaction.guild)
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
 
     cooldown_ok, remaining = bot.security_gateway.enforce_cooldown(interaction.user.id, action_type="play", window=2.5)
     if not cooldown_ok:
@@ -806,9 +946,9 @@ async def play(interaction: discord.Interaction, search: str):
             color=0xe74c3c
         )
         view = discord.ui.View()
-        view.add_item(discord.ui.Button(label="Discord Community", url=SUPPORT_INVITE_URL, style=discord.ButtonStyle.link))
-        view.add_item(discord.ui.Button(label="Official Website", url=OFFICIAL_WEBSITE_URL, style=discord.ButtonStyle.link))
-        view.add_item(discord.ui.Button(label="Donate / 贊助", url=DONATE_URL, style=discord.ButtonStyle.link))
+        view.add_item(discord.ui.Button(label=bot.i18n.get("BTN_COMMUNITY", loc), url=SUPPORT_INVITE_URL, style=discord.ButtonStyle.link))
+        view.add_item(discord.ui.Button(label=bot.i18n.get("BTN_WEBSITE", loc), url=OFFICIAL_WEBSITE_URL, style=discord.ButtonStyle.link))
+        view.add_item(discord.ui.Button(label=bot.i18n.get("BTN_DONATE", loc), url=DONATE_URL, style=discord.ButtonStyle.link))
         return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     if not interaction.user.voice or not interaction.user.voice.channel:
@@ -826,6 +966,8 @@ async def play(interaction: discord.Interaction, search: str):
             return await interaction.followup.send(bot.i18n.get("VOICE_CHANNEL_FULL", loc), ephemeral=True)
 
     player = bot.get_player(interaction.guild_id)
+    if interaction.guild_id not in bot.guild_locales:
+        player._detected_locale = loc
     player.current_text_channel = interaction.channel
 
     user_tracks = sum(1 for t in player.queue if t.get("requester_id") == interaction.user.id)
@@ -965,36 +1107,44 @@ async def play(interaction: discord.Interaction, search: str):
         await interaction.followup.send(bot.i18n.get("ADDED_BATCH", loc, count=len(tracks)))
 
 async def _set_language_handler(interaction: discord.Interaction, lang: app_commands.Choice[str]):
+    if interaction.guild_id is None:
+        return
     bot.guild_locales[interaction.guild_id] = lang.value
     bot.save_guild_locales()
     msg = bot.i18n.get("LANG_SWITCHED", lang.value)
     player = bot.get_player(interaction.guild_id)
-    await player.update_panel_inplace()
+    player._detected_locale = lang.value
     await interaction.response.send_message(msg)
+    await player.update_panel_inplace(force=True)
 
-@bot.tree.command(name="language", description="設定伺服器語言 / Set language / 言語設定")
+@bot.tree.command(name="language", description=T("Set the server display language", "cmd_language"))
+@app_commands.guild_only()
+@app_commands.describe(lang=T("Language to apply for this server", "arg_lang"))
 @app_commands.choices(lang=[
-    app_commands.Choice(name="繁體中文 (Traditional Chinese)", value="zh_TW"),
-    app_commands.Choice(name="简体中文 (Simplified Chinese)", value="zh_CN"),
-    app_commands.Choice(name="English (US)", value="en_US"),
-    app_commands.Choice(name="日本語 (Japanese)", value="ja_JP")
+    app_commands.Choice(name=T("Traditional Chinese", "choice_lang_zh_tw"), value="zh_TW"),
+    app_commands.Choice(name=T("Simplified Chinese", "choice_lang_zh_cn"), value="zh_CN"),
+    app_commands.Choice(name=T("English (US)", "choice_lang_en_us"), value="en_US"),
+    app_commands.Choice(name=T("Japanese", "choice_lang_ja_jp"), value="ja_JP"),
 ])
 @app_commands.default_permissions(manage_guild=True)
 async def language(interaction: discord.Interaction, lang: app_commands.Choice[str]):
     await _set_language_handler(interaction, lang)
 
-@bot.tree.command(name="lg", description="設定伺服器語言 (縮寫) / Set language (Alias)")
+@bot.tree.command(name="lg", description=T("Set the server display language (short alias)", "cmd_lg"))
+@app_commands.guild_only()
+@app_commands.describe(lang=T("Language to apply for this server", "arg_lang"))
 @app_commands.choices(lang=[
-    app_commands.Choice(name="繁體中文 (Traditional Chinese)", value="zh_TW"),
-    app_commands.Choice(name="简体中文 (Simplified Chinese)", value="zh_CN"),
-    app_commands.Choice(name="English (US)", value="en_US"),
-    app_commands.Choice(name="日本語 (Japanese)", value="ja_JP")
+    app_commands.Choice(name=T("Traditional Chinese", "choice_lang_zh_tw"), value="zh_TW"),
+    app_commands.Choice(name=T("Simplified Chinese", "choice_lang_zh_cn"), value="zh_CN"),
+    app_commands.Choice(name=T("English (US)", "choice_lang_en_us"), value="en_US"),
+    app_commands.Choice(name=T("Japanese", "choice_lang_ja_jp"), value="ja_JP"),
 ])
 @app_commands.default_permissions(manage_guild=True)
 async def lg(interaction: discord.Interaction, lang: app_commands.Choice[str]):
     await _set_language_handler(interaction, lang)
 
-@bot.tree.command(name="previous", description="播放上一首歌曲 / Previous track / 前の曲を再生")
+@bot.tree.command(name="previous", description=T("Play the previous track", "cmd_previous"))
+@app_commands.guild_only()
 async def previous(interaction: discord.Interaction):
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
@@ -1002,15 +1152,17 @@ async def previous(interaction: discord.Interaction):
         return await interaction.response.send_message(err_msg, ephemeral=True)
     await player.play_previous(interaction)
 
-@bot.tree.command(name="seek", description="跳轉播放時間進度 / Seek position / 再生位置を指定")
-@app_commands.describe(timestamp="時間格式 (1:30 或 90) / Time (1:30 or 90)")
+@bot.tree.command(name="seek", description=T("Seek to a timestamp in the current track", "cmd_seek"))
+@app_commands.guild_only()
+@app_commands.describe(timestamp=T("Target timestamp, e.g. 1:30 or 90", "arg_timestamp"))
 async def seek(interaction: discord.Interaction, timestamp: str):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     if not player.current:
-        return await interaction.response.send_message("No track playing.", ephemeral=True)
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
 
     seconds = 0
     if ":" in timestamp:
@@ -1020,25 +1172,39 @@ async def seek(interaction: discord.Interaction, timestamp: str):
                 seconds = int(parts[0]) * 60 + int(parts[1])
             elif len(parts) == 3:
                 seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+            else:
+                return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_TIMESTAMP", loc), ephemeral=True)
         except ValueError:
-            return await interaction.response.send_message("Invalid timestamp format.", ephemeral=True)
+            return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_TIMESTAMP", loc), ephemeral=True)
     else:
         try:
             seconds = int(timestamp)
         except ValueError:
-            return await interaction.response.send_message("Please enter valid seconds.", ephemeral=True)
+            return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_SECONDS", loc), ephemeral=True)
 
+    seconds = max(0, seconds)
     await player.seek(seconds)
-    await interaction.response.send_message(f"{seconds // 60:02d}:{seconds % 60:02d}")
+    await interaction.response.send_message(
+        bot.i18n.get("CMD_SEEKED", loc, timestamp=f"{seconds // 60:02d}:{seconds % 60:02d}")
+    )
 
-@bot.tree.command(name="autoleave", description="無人時自動離線開關 / Toggle auto-disconnect / 自動退出切り替え")
-async def autoleave(interaction: discord.Interaction):
-    loc = bot.get_guild_locale(interaction.guild)
+@bot.tree.command(name="autoleave", description=T("Toggle auto-disconnect / 24/7 stay mode", "cmd_autoleave"))
+@app_commands.guild_only()
+@app_commands.describe(mode=T("Optional: turn auto-leave on or off (leave blank to toggle)", "arg_autoleave_mode"))
+@app_commands.choices(mode=[
+    app_commands.Choice(name=T("On", "choice_on"), value="on"),
+    app_commands.Choice(name=T("Off", "choice_off"), value="off"),
+])
+async def autoleave(interaction: discord.Interaction, mode: Optional[app_commands.Choice[str]] = None):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
+    if interaction.guild_id not in bot.guild_locales:
+        player._detected_locale = loc
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
-    if player.auto_disconnect:
+    target_auto_disconnect = (mode.value == "on") if mode is not None else (not player.auto_disconnect)
+    if not target_auto_disconnect and player.auto_disconnect:
         is_patron = await bot.entitlement_manager.can_use_247(interaction.user.id)
         if not is_patron:
             embed = discord.Embed(
@@ -1049,14 +1215,15 @@ async def autoleave(interaction: discord.Interaction):
             view = discord.ui.View()
             view.add_item(discord.ui.Button(label=bot.i18n.get("PATREON_BTN_LABEL", loc), url=PATREON_URL, style=discord.ButtonStyle.link))
             return await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-    player.auto_disconnect = not player.auto_disconnect
+    player.auto_disconnect = target_auto_disconnect
     player.mode_247_enabled_by = interaction.user.id if not player.auto_disconnect else None
-    status = bot.i18n.get("STATUS_ON", loc) if player.auto_disconnect else bot.i18n.get("STATUS_247", loc)
+    status = bot.i18n.get("STATUS_ON", loc) if player.auto_disconnect else bot.i18n.get("MODE_OFF", loc)
     auto_leave_label = bot.i18n.get("PANEL_AUTODISCONNECT", loc)
     await interaction.response.send_message(f"{auto_leave_label}: {status}")
-    await player.update_panel_inplace()
+    await player.update_panel_inplace(force=True)
 
-@bot.tree.command(name="skip", description="跳過當前歌曲 / Skip track / 曲をスキップ")
+@bot.tree.command(name="skip", description=T("Skip the current track (supports voting)", "cmd_skip"))
+@app_commands.guild_only()
 async def skip(interaction: discord.Interaction):
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
@@ -1064,137 +1231,173 @@ async def skip(interaction: discord.Interaction):
         return await interaction.response.send_message(err_msg, ephemeral=True)
     await player.process_skip(interaction)
 
-@bot.tree.command(name="skipto", description="跳轉至指定序號曲目 / Skip to index / 指定番号へスキップ")
-@app_commands.describe(index="歌曲序號 / Track number / 曲番号")
+@bot.tree.command(name="skipto", description=T("Jump to a specific track number in the queue", "cmd_skipto"))
+@app_commands.guild_only()
+@app_commands.describe(index=T("Queue track number (starting from 1)", "arg_index"))
 async def skipto(interaction: discord.Interaction, index: int):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     async with player.lock:
         if not player.queue or index < 1 or index > len(player.queue):
-            return await interaction.response.send_message("Invalid index.", ephemeral=True)
+            return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_INDEX", loc), ephemeral=True)
         player.queue = player.queue[index - 1:]
         if player.loop_mode == "single":
             player.loop_mode = "off"
         player.stop_current()
-    await interaction.response.send_message(f"#{index}")
+    await interaction.response.send_message(bot.i18n.get("CMD_SKIPPED_TO", loc, index=index))
 
-@bot.tree.command(name="pause", description="暫停播放 / Pause / 一時停止")
+@bot.tree.command(name="pause", description=T("Pause playback", "cmd_pause"))
+@app_commands.guild_only()
 async def pause(interaction: discord.Interaction):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     if await player.pause_async():
-        await interaction.response.send_message("Paused.")
+        await interaction.response.send_message(bot.i18n.get("CMD_PAUSED", loc))
+        await player.update_panel_inplace(force=True)
     else:
-        await interaction.response.send_message("Not playing.", ephemeral=True)
+        await interaction.response.send_message(bot.i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
 
-@bot.tree.command(name="resume", description="繼續播放 / Resume / 再開")
+@bot.tree.command(name="resume", description=T("Resume playback", "cmd_resume"))
+@app_commands.guild_only()
 async def resume(interaction: discord.Interaction):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     if await player.resume_async():
-        await interaction.response.send_message("Resumed.")
+        await interaction.response.send_message(bot.i18n.get("CMD_RESUMED", loc))
+        await player.update_panel_inplace(force=True)
     else:
-        await interaction.response.send_message("Not paused.", ephemeral=True)
+        await interaction.response.send_message(bot.i18n.get("CMD_NOT_PAUSED", loc), ephemeral=True)
 
-@bot.tree.command(name="stop", description="停止播放並清空隊列 / Stop and clear queue / 停止")
+@bot.tree.command(name="stop", description=T("Stop playback, clear the queue, and disconnect", "cmd_stop"))
+@app_commands.guild_only()
 async def stop(interaction: discord.Interaction):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     async with player.lock:
-        player.queue.clear()
-        player.history.clear()
         player.autoplay = False
         player.loop_mode = "off"
         player.stop_ticker()
-        player.stop_current()
+        player.destroy()
     bot.players.pop(interaction.guild_id, None)
-    await interaction.response.send_message("Stopped.")
+    await interaction.response.send_message(bot.i18n.get("CMD_STOPPED", loc))
     await player.disconnect_voice()
 
-@bot.tree.command(name="queue", description="查看待播清單 / View queue / キュー確認")
+@bot.tree.command(name="queue", description=T("View the current playback queue", "cmd_queue"))
+@app_commands.guild_only()
 async def queue(interaction: discord.Interaction):
     player = bot.get_player(interaction.guild_id)
-    paginator = QueuePaginator(player.queue, player.current, locale=player.locale)
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    if interaction.guild_id not in bot.guild_locales:
+        player._detected_locale = loc
+    paginator = QueuePaginator(player.queue, player.current, locale=loc)
     await interaction.response.send_message(embed=paginator.make_embed(), view=paginator)
 
-@bot.tree.command(name="nowplaying", description="查看當前播放曲目 / View now playing / 再生中の曲")
+@bot.tree.command(name="nowplaying", description=T("Show details for the currently playing track", "cmd_nowplaying"))
+@app_commands.guild_only()
 async def nowplaying(interaction: discord.Interaction):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
     if not player.current:
-        return await interaction.response.send_message("No track playing.", ephemeral=True)
-    loc = player.locale
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
+    if interaction.guild_id not in bot.guild_locales:
+        player._detected_locale = loc
     embed = discord.Embed(
         title=bot.i18n.get("PANEL_TITLE", loc),
         description=f"[{player.current['title']}]({player.current['webpage_url']})",
         color=0x3498db
     )
     embed.set_thumbnail(url=player.current.get("thumbnail", ""))
-    duration = f"{player.current.get('duration', 0) // 60:02d}:{player.current.get('duration', 0) % 60:02d}"
+    dur_sec = int(player.current.get("duration") or 0)
+    duration = bot.i18n.get("PANEL_LIVE", loc) if player.current.get("is_live") else (f"{dur_sec // 60:02d}:{dur_sec % 60:02d}" if dur_sec > 0 else "--:--")
     embed.add_field(name=bot.i18n.get("PANEL_UPLOADER", loc), value=player.current.get("uploader", "Unknown"), inline=True)
-    embed.add_field(name=bot.i18n.get("PANEL_PROGRESS", loc), value=duration, inline=True)
+    embed.add_field(name=bot.i18n.get("PANEL_DURATION", loc), value=duration, inline=True)
     await interaction.response.send_message(embed=embed)
 
-@bot.tree.command(name="lyrics", description="查看當前歌曲或指定歌名的歌詞 / View lyrics / 歌詞を表示")
-@app_commands.describe(query="選填：指定歌名 / Optional: song title")
-async def lyrics(interaction: discord.Interaction, query: Optional[str] = None):
-    loc = bot.get_guild_locale(interaction.guild)
-    player = bot.get_player(interaction.guild_id)
+@bot.tree.command(name="lyrics", description=T("View lyrics for the current track or a song query", "cmd_lyrics"))
+@app_commands.describe(
+    query=T("Optional: song title to search", "arg_query"),
+    artist=T("Optional: artist name for more accurate matching", "arg_lyrics_artist"),
+)
+async def lyrics(interaction: discord.Interaction, query: Optional[str] = None, artist: Optional[str] = None):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    player = bot.get_player(interaction.guild_id) if interaction.guild_id is not None else None
+    if player is not None and interaction.guild_id not in bot.guild_locales:
+        player._detected_locale = loc
+    search_duration = 0
     if query and query.strip():
         search_title = query.strip()
-        search_artist = ""
+        search_artist = (artist or "").strip()
     else:
-        if not player.current and not player.current_meta:
+        if player is None or (not player.current and not player.current_meta):
             return await interaction.response.send_message(bot.i18n.get("LYRICS_NO_TRACK", loc), ephemeral=True)
         meta = player.current_meta or {}
         curr = player.current or {}
         search_title = meta.get("track_name") or curr.get("title") or meta.get("title") or ""
-        search_artist = meta.get("artist_name") or curr.get("uploader") or meta.get("uploader") or ""
+        search_artist = (artist or "").strip() or meta.get("artist_name") or curr.get("uploader") or meta.get("uploader") or ""
         if search_artist in ("Unknown", "YouTube", "StreetVoice", "Bilibili", "SoundCloud"):
             search_artist = ""
+        search_duration = int(curr.get("duration") or meta.get("duration") or 0)
     await interaction.response.defer()
-    text = await bot.resolver.get_lyrics(search_title, search_artist)
-    if not text:
+    res = await bot.resolver.get_lyrics_with_meta(search_title, search_artist, duration=search_duration)
+    if not res or not res.get("lyrics"):
         return await interaction.followup.send(bot.i18n.get("LYRICS_NOT_FOUND", loc, title=search_title), ephemeral=True)
-    display_lyrics = text if len(text) <= 3950 else text[:3947] + "..."
+    text = res["lyrics"]
+    matched_artist = res.get("matched_artist") or "Unknown"
+    matched_track = res.get("matched_title") or search_title
+    prefix = ""
+    if res.get("confidence") == "uncertain":
+        prefix = f"> {bot.i18n.get('LYRICS_UNCERTAIN_NOTE', loc, artist=matched_artist, track=matched_track)}\n\n"
+    max_body = max(500, 3950 - len(prefix))
+    body = text if len(text) <= max_body else text[: max_body - 3] + "..."
     embed = discord.Embed(
-        title=bot.i18n.get("LYRICS_TITLE", loc, title=search_title)[:256],
-        description=display_lyrics,
-        color=0x3498db
+        title=bot.i18n.get("LYRICS_TITLE", loc, title=matched_track or search_title)[:256],
+        description=f"{prefix}{body}",
+        color=0xf39c12 if res.get("confidence") == "uncertain" else 0x3498db,
     )
-    embed.set_footer(text=bot.i18n.get("LYRICS_FOOTER", loc))
+    embed.set_footer(text=bot.i18n.get("LYRICS_FOOTER_MATCHED", loc, artist=matched_artist, track=matched_track)[:2048])
     await interaction.followup.send(embed=embed)
 
-@bot.tree.command(name="volume", description="調整音量 (1 - 200) / Adjust volume / 音量調整")
-@app_commands.describe(level="音量百分比 (1 - 200) / Volume percentage (1 - 200)")
+@bot.tree.command(name="volume", description=T("Adjust playback volume percentage (1 - 200)", "cmd_volume"))
+@app_commands.guild_only()
+@app_commands.describe(level=T("Volume percentage (1 - 200)", "arg_level"))
 async def volume(interaction: discord.Interaction, level: int):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     if level < 1 or level > 200:
-        return await interaction.response.send_message("1 - 200 only.", ephemeral=True)
+        return await interaction.response.send_message(bot.i18n.get("CMD_VOLUME_RANGE", loc), ephemeral=True)
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     await player.set_volume(level / 100.0)
-    await interaction.response.send_message(f"{level}%")
+    await interaction.response.send_message(bot.i18n.get("CMD_VOLUME_SET", loc, level=level))
+    await player.update_panel_inplace(force=True)
 
-@bot.tree.command(name="equalizer", description="調整等化器 (EQ) / Change equalizer preset / EQ設定")
+@bot.tree.command(name="equalizer", description=T("Switch EQ preset (slight delay on switch)", "cmd_equalizer"))
+@app_commands.guild_only()
+@app_commands.describe(preset=T("Choose an audio equalizer preset", "arg_preset"))
 @app_commands.choices(preset=[
-    app_commands.Choice(name="原音 / Flat", value="flat"),
-    app_commands.Choice(name="重低音 / Bass Boost", value="bass"),
-    app_commands.Choice(name="極限重低音 / Bass Extreme", value="bass_extreme"),
-    app_commands.Choice(name="人聲清晰 / Vocal Boost", value="vocal"),
-    app_commands.Choice(name="高音通透 / Treble Boost", value="treble")
+    app_commands.Choice(name=T("Off", "choice_eq_flat"), value="flat"),
+    app_commands.Choice(name=T("Bass", "choice_eq_bass"), value="bass"),
+    app_commands.Choice(name=T("Vocal", "choice_eq_vocal"), value="vocal"),
+    app_commands.Choice(name=T("Treble", "choice_eq_treble"), value="treble"),
 ])
 async def equalizer(interaction: discord.Interaction, preset: app_commands.Choice[str]):
-    loc = bot.get_guild_locale(interaction.guild)
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
+    if interaction.guild_id not in bot.guild_locales:
+        player._detected_locale = loc
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
@@ -1211,50 +1414,67 @@ async def equalizer(interaction: discord.Interaction, preset: app_commands.Choic
             return await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
     await player.set_eq(preset.value)
     player.eq_enabled_by = interaction.user.id if preset.value != "flat" else None
-    await interaction.response.send_message(preset.name)
-    await player.update_panel_inplace()
+    eq_label = EQ_LABELS.get(loc, EQ_LABELS["zh_TW"]).get(preset.value, str(preset.name))
+    await interaction.response.send_message(bot.i18n.get("CMD_EQ_SET", loc, label=eq_label))
+    await player.update_panel_inplace(force=True)
 
-@bot.tree.command(name="shuffle", description="隨機打亂隊列 / Shuffle queue / シャッフル")
+@bot.tree.command(name="shuffle", description=T("Shuffle the current playback queue", "cmd_shuffle"))
+@app_commands.guild_only()
 async def shuffle(interaction: discord.Interaction):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     async with player.lock:
         if len(player.queue) < 2:
-            return await interaction.response.send_message("Queue too short.", ephemeral=True)
+            return await interaction.response.send_message(bot.i18n.get("CMD_QUEUE_TOO_SHORT", loc), ephemeral=True)
         random.shuffle(player.queue)
-    await interaction.response.send_message("Shuffled.")
+    await interaction.response.send_message(bot.i18n.get("CMD_SHUFFLED", loc))
+    await player.update_panel_inplace(force=True)
 
-@bot.tree.command(name="loop", description="切換循環模式 / Set loop mode / ループ設定")
+@bot.tree.command(name="loop", description=T("Set the playback loop mode", "cmd_loop"))
+@app_commands.guild_only()
+@app_commands.describe(mode=T("Choose loop playback mode", "arg_mode"))
 @app_commands.choices(mode=[
-    app_commands.Choice(name="關閉 / Off", value="off"),
-    app_commands.Choice(name="單曲循環 / Single", value="single"),
-    app_commands.Choice(name="佇列循環 / Queue", value="queue")
+    app_commands.Choice(name=T("Off", "choice_loop_off"), value="off"),
+    app_commands.Choice(name=T("Single Track", "choice_loop_single"), value="single"),
+    app_commands.Choice(name=T("Queue", "choice_loop_queue"), value="queue"),
 ])
 async def loop(interaction: discord.Interaction, mode: app_commands.Choice[str]):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
+    if interaction.guild_id not in bot.guild_locales:
+        player._detected_locale = loc
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     player.loop_mode = mode.value
-    await interaction.response.send_message(mode.name)
+    mode_keys = {"off": "MODE_OFF", "single": "MODE_SINGLE", "queue": "MODE_QUEUE"}
+    mode_label = bot.i18n.get(mode_keys.get(mode.value, "MODE_OFF"), loc)
+    await interaction.response.send_message(mode_label)
+    await player.update_panel_inplace(force=True)
 
-@bot.tree.command(name="remove", description="刪除隊列歌曲 / Remove song from queue / 曲を削除")
-@app_commands.describe(index="歌曲序號 / Track number / 曲番号")
+@bot.tree.command(name="remove", description=T("Remove a specific track from the queue", "cmd_remove"))
+@app_commands.guild_only()
+@app_commands.describe(index=T("Queue track number (starting from 1)", "arg_index"))
 async def remove(interaction: discord.Interaction, index: int):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     async with player.lock:
         if index < 1 or index > len(player.queue):
-            return await interaction.response.send_message("Invalid index.", ephemeral=True)
+            return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_INDEX", loc), ephemeral=True)
         removed = player.queue.pop(index - 1)
-    await interaction.response.send_message(f"Removed: {removed['title']}")
+    await interaction.response.send_message(bot.i18n.get("CMD_REMOVED", loc, title=removed.get("title", "Unknown")))
+    await player.update_panel_inplace(force=True)
 
-@bot.tree.command(name="clear", description="清空隊列 / Clear queue / キューを消去")
+@bot.tree.command(name="clear", description=T("Clear all tracks from the queue", "cmd_clear"))
+@app_commands.guild_only()
 async def clear(interaction: discord.Interaction):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.get_player(interaction.guild_id)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
@@ -1262,7 +1482,66 @@ async def clear(interaction: discord.Interaction):
     async with player.lock:
         count = len(player.queue)
         player.queue.clear()
-    await interaction.response.send_message(f"Cleared {count} tracks.")
+    await interaction.response.send_message(bot.i18n.get("CMD_CLEARED", loc, count=count))
+    await player.update_panel_inplace(force=True)
+
+@bot.tree.command(name="top", description=T("View monthly or all-time top music charts", "cmd_top"))
+@app_commands.guild_only()
+@app_commands.describe(scope=T("Ranking scope (defaults to this server's monthly chart)", "arg_top_scope"))
+@app_commands.choices(scope=[
+    app_commands.Choice(name=T("This Server (This Month)", "choice_top_guild_month"), value="guild_month"),
+    app_commands.Choice(name=T("This Server (All Time)", "choice_top_guild_all"), value="guild_all"),
+    app_commands.Choice(name=T("Global (This Month)", "choice_top_global_month"), value="global_month"),
+])
+async def top(interaction: discord.Interaction, scope: Optional[app_commands.Choice[str]] = None):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    scope_val = scope.value if scope else "guild_month"
+    stats = await bot.play_stats.get_top_stats(interaction.guild_id or 0, scope=scope_val)
+
+    title_keys = {
+        "guild_month": "TOP_TITLE_GUILD_MONTH",
+        "guild_all": "TOP_TITLE_GUILD_ALL",
+        "global_month": "TOP_TITLE_GLOBAL_MONTH",
+    }
+    title = bot.i18n.get(title_keys.get(scope_val, "TOP_TITLE_GUILD_MONTH"), loc, month=stats["month_key"])
+    tracks = stats.get("tracks") or []
+    if not tracks:
+        embed = discord.Embed(title=title, description=bot.i18n.get("TOP_EMPTY", loc), color=0xf1c40f)
+        return await interaction.response.send_message(embed=embed)
+
+    medals = ("🥇", "🥈", "🥉")
+    lines = []
+    for idx, tr in enumerate(tracks):
+        rank_badge = medals[idx] if idx < 3 else f"`#{idx + 1}`"
+        raw_title = str(tr.get("title") or "Unknown")
+        short_title = raw_title[:48] + ("..." if len(raw_title) > 48 else "")
+        web_url = str(tr.get("webpage_url") or "")
+        label = f"[{short_title}]({web_url})" if web_url.startswith("http") else f"**{short_title}**"
+        plays_str = bot.i18n.get("TOP_PLAYS_UNIT", loc, count=tr["count"])
+        lines.append(f"{rank_badge} {label} — {plays_str}")
+
+    embed = discord.Embed(
+        title=title,
+        description="\n".join(lines)[:4000],
+        color=0xf1c40f,
+    )
+    if interaction.guild and interaction.guild.icon and scope_val != "global_month":
+        embed.set_thumbnail(url=interaction.guild.icon.url)
+
+    requesters = stats.get("requesters") or []
+    if requesters:
+        req_lines = [
+            f"{medals[i] if i < 3 else f'`#{i + 1}`'} <@{r['user_id']}> — {bot.i18n.get('TOP_PLAYS_UNIT', loc, count=r['count'])}"
+            for i, r in enumerate(requesters)
+        ]
+        embed.add_field(
+            name=bot.i18n.get("TOP_REQUESTERS_HEADER", loc),
+            value="\n".join(req_lines),
+            inline=False,
+        )
+
+    embed.set_footer(text=bot.i18n.get("TOP_FOOTER", loc, total=stats.get("total_plays", 0)))
+    await interaction.response.send_message(embed=embed)
 
 STATE_FILE = os.path.join("/app/data" if os.path.exists("/app/data") else "data", "state_snapshot.json")
 
@@ -1322,7 +1601,8 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
             player.volume = data.get("volume", 1.0)
             player.loop_mode = data.get("loop_mode", "off")
             player.autoplay = data.get("autoplay", True)
-            player.current_eq = data.get("current_eq", "flat")
+            saved_eq = data.get("current_eq", "flat")
+            player.current_eq = saved_eq if saved_eq in EQ_LABELS["zh_TW"] else "flat"
             player.queue = data.get("queue", [])
 
             current_item = data.get("current")
@@ -1349,7 +1629,7 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
     await asyncio.gather(*tasks, return_exceptions=True)
 
 async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
-    global GuildPlayer, QueuePaginator, UniversalResolver
+    global GuildPlayer, QueuePaginator, UniversalResolver, EQ_LABELS
     try:
         import importlib
         import core.wavelink_node
@@ -1362,6 +1642,7 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
         UniversalResolver = core.resolver.UniversalResolver
         GuildPlayer = core.player.GuildPlayer
         QueuePaginator = core.player.QueuePaginator
+        EQ_LABELS = core.player.EQ_LABELS
         old_resolver = getattr(bot_instance, "resolver", None)
         bot_instance.resolver = UniversalResolver()
         if hasattr(bot_instance, "_setup_resolver_alert"):
@@ -1404,13 +1685,12 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
     except Exception as e:
         return False, f"Hot-reload failed: {e}"
 
-@bot.tree.command(name="reload", description="熱重載核心模組 (管理員專用) / Hot reload modules")
-async def _reload_command(interaction: discord.Interaction):
-    if not await bot.is_owner(interaction.user):
-        return await interaction.response.send_message("Only the bot owner can reload modules.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
+@bot.command(name="reload")
+@commands.is_owner()
+async def cmd_reload(ctx: commands.Context):
+    status_msg = await ctx.send("Reloading core modules and locales...")
     success, msg = await perform_hot_reload(bot)
-    await interaction.followup.send(msg, ephemeral=True)
+    await status_msg.edit(content=msg)
 
 async def execute_server_broadcast(bot_instance: commands.Bot, message: str, title: str) -> tuple[int, int]:
     embed = discord.Embed(
@@ -1472,14 +1752,38 @@ async def cmd_broadcast(ctx: commands.Context, *, message: str):
     success, failed = await execute_server_broadcast(bot, message, "官方系統公告 / Official Announcement")
     await status_msg.edit(content=f"Broadcast complete: Sent to {success} guilds ({failed} failed/skipped).")
 
-@bot.tree.command(name="broadcast", description="[擁有者專用] 向所有伺服器推播公告 / Broadcast announcement to all servers")
-@app_commands.describe(message="公告內容 / Message content", title="公告標題 / Title")
-async def slash_broadcast(interaction: discord.Interaction, message: str, title: Optional[str] = "官方系統公告 / Official Announcement"):
-    if not await bot.is_owner(interaction.user):
-        return await interaction.response.send_message("Only the bot owner can use this command.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
-    success, failed = await execute_server_broadcast(bot, message, title)
-    await interaction.followup.send(f"Broadcast complete: Sent to {success} guilds ({failed} failed/skipped).", ephemeral=True)
+if SUPPORT_GUILD_ID:
+    _support_guild_obj = discord.Object(id=SUPPORT_GUILD_ID)
+
+    @bot.tree.command(
+        name="reload",
+        description=T("[Owner Only] Hot reload core modules and locales", "cmd_reload"),
+        guild=_support_guild_obj,
+    )
+    @app_commands.default_permissions(administrator=True)
+    async def _reload_command(interaction: discord.Interaction):
+        if not await bot.is_owner(interaction.user):
+            return await interaction.response.send_message("Only the bot owner can reload modules.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        success, msg = await perform_hot_reload(bot)
+        await interaction.followup.send(msg, ephemeral=True)
+
+    @bot.tree.command(
+        name="broadcast",
+        description=T("[Owner Only] Broadcast an announcement to all servers", "cmd_broadcast"),
+        guild=_support_guild_obj,
+    )
+    @app_commands.describe(
+        message=T("Announcement content", "arg_broadcast_message"),
+        title=T("Announcement title (optional)", "arg_broadcast_title"),
+    )
+    @app_commands.default_permissions(administrator=True)
+    async def slash_broadcast(interaction: discord.Interaction, message: str, title: Optional[str] = "官方系統公告 / Official Announcement"):
+        if not await bot.is_owner(interaction.user):
+            return await interaction.response.send_message("Only the bot owner can use this command.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        success, failed = await execute_server_broadcast(bot, message, title)
+        await interaction.followup.send(f"Broadcast complete: Sent to {success} guilds ({failed} failed/skipped).", ephemeral=True)
 
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):

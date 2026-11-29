@@ -1561,18 +1561,23 @@ class UniversalResolver:
         expected_duration: int = 0,
         track_name: str = "",
         artist_name: str = "",
+        is_ytm: bool = False,
+        artwork_url: str = "",
+        rank_index: int = -1,
     ) -> int:
         score = 0
         t = self._normalize_cjk(title)
         u = self._normalize_cjk(uploader)
+        u_base = re.sub(r"\s*-\s*topic\s*$", "", u).strip()
+        u_clean = self._clean_title_for_comparison(u_base) or u_base
         q = self._normalize_cjk(query).strip() if query else ""
         combined_q = f"{q} {self._normalize_cjk(track_name)} {self._normalize_cjk(artist_name)}".strip()
 
         clean_q = self._clean_title_for_comparison(q)
         clean_t = self._clean_title_for_comparison(title)
 
-        if clean_q and clean_t and clean_q == clean_t:
-            score += 5000
+        def _valid_token(tok: str) -> bool:
+            return len(tok) > 1 or bool(re.search(r"[\u4e00-\u9fff]", tok))
 
         if track_name:
             clean_track = self._clean_title_for_comparison(track_name) or self._normalize_cjk(track_name)
@@ -1582,15 +1587,14 @@ class UniversalResolver:
                 return -25000
             score += int(title_ratio * 5500)
             if clean_track and clean_track == clean_t:
-                score += 2000
+                score += 2500
             if clean_artist:
-                u_clean = self._clean_title_for_comparison(uploader) or u
                 art_in_u = self._text_match_ratio(clean_artist, u_clean)
                 art_in_t = self._text_match_ratio(clean_artist, clean_t)
                 if art_in_u >= 0.6:
-                    score += 3500
+                    score += 5500
                 elif art_in_t >= 0.6:
-                    score += 2500
+                    score += 1500
                 else:
                     score -= 6000
         else:
@@ -1600,47 +1604,94 @@ class UniversalResolver:
                 p0 = self._clean_title_for_comparison(q_parts[0])
                 p1 = self._clean_title_for_comparison(q_parts[1])
 
-                def _valid_token(tok: str) -> bool:
-                    return len(tok) > 1 or bool(re.search(r"[\u4e00-\u9fff]", tok))
-
                 p0_in_t = any(w in clean_t for w in p0.split() if _valid_token(w)) or self._text_match_ratio(p0, clean_t) >= 0.6
                 p1_in_t = any(w in clean_t for w in p1.split() if _valid_token(w)) or self._text_match_ratio(p1, clean_t) >= 0.6
-                p0_in_u = any(w in u for w in p0.split() if _valid_token(w)) or self._text_match_ratio(p0, u) >= 0.6
-                p1_in_u = any(w in u for w in p1.split() if _valid_token(w)) or self._text_match_ratio(p1, u) >= 0.6
+                p0_in_u = any(w in u_clean for w in p0.split() if _valid_token(w)) or self._text_match_ratio(p0, u_clean) >= 0.6
+                p1_in_u = any(w in u_clean for w in p1.split() if _valid_token(w)) or self._text_match_ratio(p1, u_clean) >= 0.6
 
                 if p0_in_t and (p1_in_t or p1_in_u):
                     score += 4000
                     if p1_in_u:
-                        score += 1500
+                        score += 4500
+                    if p0 and p0 == clean_t:
+                        score += 1200
                 elif p1_in_t and (p0_in_t or p0_in_u):
                     score += 4000
                     if p0_in_u:
-                        score += 1500
+                        score += 4500
+                    if p1 and p1 == clean_t:
+                        score += 1200
                 elif p0_in_t or p1_in_t:
                     score += 1500
                 else:
                     return -20000
             else:
-                ratio = self._text_match_ratio(clean_q, f"{clean_t} {u}".strip())
+                ratio = self._text_match_ratio(clean_q, f"{clean_t} {u_clean}".strip())
                 if clean_q and ratio < 0.35:
                     return -15000
                 score += int(ratio * 3000)
 
-        if " - topic" in u or u.endswith(" topic"):
-            score += 4000
-        elif "vevo" in u:
-            score += 3200
-        elif any(k in u for k in ["official", "records", "music", "entertainment", "channel", "sony", "universal", "warner", "avex", "king records", "lantis", "jyp", "hybe", "smtown", "yg"]):
-            score += 2000
+                q_tokens = [w for w in clean_q.split() if _valid_token(w)]
+                if len(q_tokens) >= 2:
+                    t_matched = [tok for tok in q_tokens if self._text_match_ratio(tok, clean_t) >= 0.6]
+                    u_matched = [tok for tok in q_tokens if len(tok) >= 2 and self._text_match_ratio(tok, u_clean) >= 0.6]
+                    if t_matched and u_matched:
+                        score += 5500
+                        if clean_t in t_matched:
+                            score += 1000
+                elif clean_q and clean_t and clean_q == clean_t:
+                    score += 1500
 
-        if any(k in t for k in ["official audio", "official track", "audio"]):
+        is_official_art = bool(artwork_url and "lh3.googleusercontent.com" in artwork_url.lower())
+        is_topic = (" - topic" in u or u.endswith(" topic"))
+        is_vevo = ("vevo" in u)
+        official_label_kws = [
+            "official", "官方", "公式", "records", "唱片", "entertainment", "娛樂", "工作室",
+            "sony", "索尼", "universal", "環球", "warner", "華納", "avex", "愛貝克思",
+            "king records", "lantis", "jyp", "hybe", "smtown", "bighit", "yg entertainment",
+            "滾石", "相信音樂", "華研", "杰威爾", "福茂", "海蝶", "種子", "添翼", "顏社",
+            "角頭", "摩登天空", "亞神", "豐華", "him international", "binmusic", "rock records",
+            "jvr music", "linfair"
+        ]
+        is_official_label = any(self._normalize_cjk(k) in u for k in official_label_kws)
+        is_official_source = is_topic or is_vevo or is_official_label or is_official_art
+
+        if is_ytm:
+            score += 4500
+        if is_official_art:
             score += 3000
-        elif any(k in t for k in ["official lyric", "official lyrics", "lyric video", "lyrics video"]):
+        if is_topic:
+            score += 5500
+        elif is_vevo:
+            score += 4500
+        elif is_official_label:
+            score += 3500
+        elif any(k in u for k in ("music", "音樂", "音乐")):
+            score += 500
+
+        if rank_index >= 0:
+            score += max(0, 600 - rank_index * 100)
+
+        if any(self._normalize_cjk(k) in t for k in ["official audio", "official track", "官方音源", "官方音檔"]):
+            score += 3000
+        elif any(self._normalize_cjk(k) in t for k in ["official lyric", "official lyrics", "官方歌詞"]):
             score += 2400
-        elif any(k in t for k in ["official music video", "official mv", "music video"]):
+        elif any(self._normalize_cjk(k) in t for k in ["official music video", "official mv", "官方mv", "官方完整版"]):
             score += 2200
         elif any(k in t for k in ["studio version", "album version", "original version"]):
             score += 1800
+
+        unofficial_lyric_kws = [
+            "歌詞", "歌詞版", "歌詞同步", "lyrics", "lyric", "字幕", "拼音", "粵拼", "羅馬拼音", "空耳"
+        ]
+        has_official_in_title = any(self._normalize_cjk(k) in t for k in ["official", "官方", "公式"])
+        if not is_official_source and not has_official_in_title:
+            if any(
+                self._kw_hit(self._normalize_cjk(lk), t)
+                and not self._kw_hit(self._normalize_cjk(lk), combined_q)
+                for lk in unofficial_lyric_kws
+            ):
+                score -= 8000
 
         if view_count >= 1_000_000:
             score += 2500
@@ -1683,10 +1734,15 @@ class UniversalResolver:
             if self._kw_hit(norm_sk, t) and not self._kw_hit(norm_sk, combined_q):
                 score -= 60000
 
-        live_keywords = ["live", "concert", "fancam"]
+        live_keywords = [
+            "live", "concert", "fancam", "現場", "演唱會", "音樂節", "音樂祭",
+            "金音獎", "金曲獎", "大團誕生", "live house", "live session", "unplugged",
+            "stage", "純享版"
+        ]
         for lk in live_keywords:
-            if self._kw_hit(lk, t) and not self._kw_hit(lk, combined_q):
-                score -= 2500
+            norm_lk = self._normalize_cjk(lk)
+            if self._kw_hit(norm_lk, t) and not self._kw_hit(norm_lk, combined_q):
+                score -= 6000
 
         if expected_duration > 0 and duration > 0:
             d = abs(duration - expected_duration)
@@ -1816,7 +1872,7 @@ class UniversalResolver:
                     entries,
                     key=lambda x: self._score_music_candidate(
                         x.get("title", ""),
-                        x.get("uploader", ""),
+                        x.get("uploader") or x.get("channel") or "",
                         query=query,
                         duration=int(x.get("duration") or 0),
                         view_count=int(x.get("view_count") or 0),
@@ -1826,7 +1882,7 @@ class UniversalResolver:
                 )
                 if ranked and self._score_music_candidate(
                     ranked[0].get("title", ""),
-                    ranked[0].get("uploader", ""),
+                    ranked[0].get("uploader") or ranked[0].get("channel") or "",
                     query=query,
                     duration=int(ranked[0].get("duration") or 0),
                     view_count=int(ranked[0].get("view_count") or 0),
@@ -1846,7 +1902,7 @@ class UniversalResolver:
                                     retry_entries,
                                     key=lambda x: self._score_music_candidate(
                                         x.get("title", ""),
-                                        x.get("uploader", ""),
+                                        x.get("uploader") or x.get("channel") or "",
                                         query=query,
                                         duration=int(x.get("duration") or 0),
                                         view_count=int(x.get("view_count") or 0),
@@ -1856,14 +1912,14 @@ class UniversalResolver:
                                 )
                                 if ranked_retry and self._score_music_candidate(
                                     ranked_retry[0].get("title", ""),
-                                    ranked_retry[0].get("uploader", ""),
+                                    ranked_retry[0].get("uploader") or ranked_retry[0].get("channel") or "",
                                     query=query,
                                     duration=int(ranked_retry[0].get("duration") or 0),
                                     view_count=int(ranked_retry[0].get("view_count") or 0),
                                     expected_duration=expected_duration
                                 ) > self._score_music_candidate(
                                     ranked[0].get("title", ""),
-                                    ranked[0].get("uploader", ""),
+                                    ranked[0].get("uploader") or ranked[0].get("channel") or "",
                                     query=query,
                                     duration=int(ranked[0].get("duration") or 0),
                                     view_count=int(ranked[0].get("view_count") or 0),
@@ -1884,7 +1940,7 @@ class UniversalResolver:
                     "search_query": final_target,
                     "id": vid_id if re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)) else None,
                     "duration": int(chosen.get("duration") or 0),
-                    "uploader": chosen.get("uploader", "Unknown"),
+                    "uploader": chosen.get("uploader") or chosen.get("channel") or "Unknown",
                     "thumbnail": chosen.get("thumbnail") or "",
                     "webpage_url": final_target
                 }]
@@ -1974,7 +2030,7 @@ class UniversalResolver:
         self._sponsorblock_cache[video_id] = offset
         return offset
 
-    async def get_youtube_direct_stream(self, target_url: str) -> Optional[Dict[str, Any]]:
+    async def get_youtube_direct_stream(self, target_url: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         clean_target = (target_url or "").strip()
         if not clean_target:
             return None
@@ -1986,7 +2042,9 @@ class UniversalResolver:
         cache_key = f"direct_yt:{clean_target}"
         now = time.time()
         async with self._cache_lock:
-            if cache_key in self._stream_cache:
+            if force_refresh:
+                self._stream_cache.pop(cache_key, None)
+            elif cache_key in self._stream_cache:
                 cached_time, cached_val = self._stream_cache[cache_key]
                 if now - cached_time < 3600:
                     return dict(cached_val)
@@ -2192,7 +2250,7 @@ class UniversalResolver:
                 }
 
             search_q = self.clean_for_search(clean_target) or clean_target
-            search_target = f"ytsearch2:{search_q}"
+            search_target = f"ytsearch5:{search_q}"
 
             def _extract():
                 if is_bili:
@@ -2275,7 +2333,7 @@ class UniversalResolver:
                         valid_entries,
                         key=lambda x: self._score_music_candidate(
                             x.get("title", ""),
-                            x.get("uploader", ""),
+                            x.get("uploader") or x.get("channel") or "",
                             query=clean_target,
                             duration=int(x.get("duration") or 0),
                             view_count=int(x.get("view_count") or 0),
@@ -2285,7 +2343,7 @@ class UniversalResolver:
                     )
                     if ranked and self._score_music_candidate(
                         ranked[0].get("title", ""),
-                        ranked[0].get("uploader", ""),
+                        ranked[0].get("uploader") or ranked[0].get("channel") or "",
                         query=clean_target,
                         duration=int(ranked[0].get("duration") or 0),
                         view_count=int(ranked[0].get("view_count") or 0),
@@ -2309,7 +2367,7 @@ class UniversalResolver:
                                         r_entries,
                                         key=lambda x: self._score_music_candidate(
                                             x.get("title", ""),
-                                            x.get("uploader", ""),
+                                            x.get("uploader") or x.get("channel") or "",
                                             query=clean_target,
                                             duration=int(x.get("duration") or 0),
                                             view_count=int(x.get("view_count") or 0),
@@ -2319,14 +2377,14 @@ class UniversalResolver:
                                     )
                                     if ranked_retry and self._score_music_candidate(
                                         ranked_retry[0].get("title", ""),
-                                        ranked_retry[0].get("uploader", ""),
+                                        ranked_retry[0].get("uploader") or ranked_retry[0].get("channel") or "",
                                         query=clean_target,
                                         duration=int(ranked_retry[0].get("duration") or 0),
                                         view_count=int(ranked_retry[0].get("view_count") or 0),
                                         expected_duration=expected_duration
                                     ) > self._score_music_candidate(
                                         ranked[0].get("title", ""),
-                                        ranked[0].get("uploader", ""),
+                                        ranked[0].get("uploader") or ranked[0].get("channel") or "",
                                         query=clean_target,
                                         duration=int(ranked[0].get("duration") or 0),
                                         view_count=int(ranked[0].get("view_count") or 0),
@@ -2446,7 +2504,7 @@ class UniversalResolver:
             res_dict = {
                 "id": video_id,
                 "title": title,
-                "uploader": info.get("uploader", "Unknown"),
+                "uploader": info.get("uploader") or info.get("channel") or "Unknown",
                 "duration": duration,
                 "thumbnail": info.get("thumbnail") or "",
                 "webpage_url": web_url,
@@ -2670,16 +2728,28 @@ class UniversalResolver:
             try:
                 info = await loop.run_in_executor(self.executor, _extract_mix)
                 if info and "entries" in info:
+                    fallback_rec = None
                     for entry in info["entries"]:
                         if not entry:
                             continue
                         e_id = entry.get("id")
                         if e_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(e_id)) and e_id != video_id and e_id not in history_ids:
-                            return {
+                            rec = {
                                 "title": entry.get("title", "Recommended Track"),
                                 "search_query": f"https://www.youtube.com/watch?v={e_id}",
                                 "id": e_id
                             }
+                            if fallback_rec is None:
+                                fallback_rec = rec
+                            sc = self._score_music_candidate(
+                                entry.get("title", ""),
+                                entry.get("uploader") or entry.get("channel") or "",
+                                duration=int(entry.get("duration") or 0),
+                            )
+                            if sc >= 0:
+                                return rec
+                    if fallback_rec is not None:
+                        return fallback_rec
             except Exception:
                 pass
 
@@ -2723,7 +2793,7 @@ class UniversalResolver:
                     valid_entries,
                     key=lambda x: self._score_music_candidate(
                         x.get("title", ""),
-                        x.get("uploader", ""),
+                        x.get("uploader") or x.get("channel") or "",
                         query=clean_seed or current_info.get("title", ""),
                         duration=int(x.get("duration") or 0)
                     ),
@@ -2740,58 +2810,258 @@ class UniversalResolver:
 
         return None
 
-    async def get_lyrics(self, title: str, artist: str = "") -> Optional[str]:
-        clean_title = self.clean_for_search(title or "")
+    async def get_lyrics_with_meta(
+        self,
+        title: str,
+        artist: str = "",
+        duration: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        raw_title = (title or "").strip()
+        if not raw_title:
+            return None
+
+        clean_title = self.clean_for_search(raw_title)
         clean_title = re.sub(r"[\(\[（【].*?[\)\]）】]", "", clean_title).strip()
-        if " - " in clean_title and not artist:
-            parts = clean_title.split(" - ", 1)
-            artist = parts[0].strip()
-            clean_title = parts[1].strip()
+        clean_title = re.sub(r"[\"'「」『』《》〈〉]", "", clean_title).strip()
         if not clean_title:
             return None
 
-        clean_artist = re.sub(r"\s*-\s*Topic$", "", artist or "", flags=re.I)
-        clean_artist = re.sub(r"\b(VEVO|Official)\b", "", clean_artist, flags=re.I).strip()
+        def _extract_artist_aliases(raw_art: str) -> List[str]:
+            if not raw_art:
+                return []
+            base = unicodedata.normalize("NFKC", str(raw_art)).strip()
+            base = re.sub(r"\s*-\s*Topic$", "", base, flags=re.I)
+            base = re.sub(r"\b(VEVO|Official|Channel|Music)\b", "", base, flags=re.I).strip()
+            aliases: List[str] = []
+            if base:
+                aliases.append(base)
+            for part in re.split(r"\s*(?:[_/|,&×✕]|feat\.|ft\.)\s*", base, flags=re.I):
+                part_c = part.strip(" -–—")
+                if part_c and part_c not in aliases:
+                    aliases.append(part_c)
+            return aliases
 
         def _clean_lrc(raw: Optional[str]) -> Optional[str]:
             if not raw:
                 return None
             return re.sub(r"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*", "", raw).strip() or None
 
+        def _item_lyrics(item: Dict[str, Any]) -> Optional[str]:
+            return (item.get("plainLyrics") or "").strip() or _clean_lrc(item.get("syncedLyrics"))
+
+        artist_aliases = _extract_artist_aliases(artist)
+        artist_aliases_norm = {self._normalize_cjk(a) for a in artist_aliases if self._normalize_cjk(a)}
+
+        candidate_pairs: List[tuple[str, str]] = []
+        title_candidates: List[str] = [clean_title]
+        sep_match = re.search(r"\s+[-—–]\s+", clean_title)
+        if sep_match:
+            left = clean_title[:sep_match.start()].strip()
+            right = clean_title[sep_match.end():].strip()
+            if left and right:
+                left_norm = self._normalize_cjk(left)
+                right_norm = self._normalize_cjk(right)
+                left_is_art = any(a in left_norm or left_norm in a for a in artist_aliases_norm if len(a) >= 2)
+                right_is_art = any(a in right_norm or right_norm in a for a in artist_aliases_norm if len(a) >= 2)
+                if right_is_art and not left_is_art:
+                    candidate_pairs.append((left, right))
+                    title_candidates.insert(0, left)
+                elif left_is_art and not right_is_art:
+                    candidate_pairs.append((right, left))
+                    title_candidates.insert(0, right)
+                else:
+                    candidate_pairs.append((right, left))
+                    candidate_pairs.append((left, right))
+                    title_candidates.extend([right, left])
+
+        for t_cand in list(dict.fromkeys(title_candidates)):
+            if artist_aliases:
+                for a_cand in artist_aliases[:3]:
+                    candidate_pairs.append((t_cand, a_cand))
+            else:
+                candidate_pairs.append((t_cand, ""))
+
+        dedup_pairs: List[tuple[str, str]] = []
+        seen_pairs = set()
+        for pt, pa in candidate_pairs:
+            k = (pt.lower(), pa.lower())
+            if pt and k not in seen_pairs:
+                seen_pairs.add(k)
+                dedup_pairs.append((pt, pa))
+
+        # Include extracted dash-artist aliases for scoring against LRCLIB results
+        for _, pa in dedup_pairs:
+            pa_norm = self._normalize_cjk(pa)
+            if pa_norm:
+                artist_aliases_norm.add(pa_norm)
+        expected_titles_norm = [self._normalize_cjk(t) for t in dict.fromkeys(title_candidates) if self._normalize_cjk(t)]
+
         session = await self.get_session()
-        if clean_artist:
+
+        # Stage 1: Exact /api/get when both track & artist are known
+        for cand_t, cand_a in dedup_pairs[:4]:
+            if not cand_a:
+                continue
             url = (
-                f"https://lrclib.net/api/get?track_name={urllib.parse.quote(clean_title)}"
-                f"&artist_name={urllib.parse.quote(clean_artist)}"
+                f"https://lrclib.net/api/get?track_name={urllib.parse.quote(cand_t)}"
+                f"&artist_name={urllib.parse.quote(cand_a)}"
             )
+            if duration and duration > 0:
+                url += f"&duration={int(duration)}"
             try:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        lyrics = (data.get("plainLyrics") or "").strip() or _clean_lrc(data.get("syncedLyrics"))
+                        lyrics = _item_lyrics(data)
                         if lyrics:
-                            return lyrics
+                            item_dur = float(data.get("duration") or 0)
+                            if duration <= 0 or item_dur <= 0 or abs(item_dur - duration) <= 20:
+                                return {
+                                    "lyrics": lyrics,
+                                    "matched_title": str(data.get("trackName") or cand_t),
+                                    "matched_artist": str(data.get("artistName") or cand_a),
+                                    "confidence": "high",
+                                }
             except Exception:
                 pass
 
-        queries = [f"{clean_title} {clean_artist}".strip()] if clean_artist else [clean_title]
-        if clean_artist:
-            queries.append(clean_title)
+        # Stage 2: Search across structured + free-text queries (plus simplified CJK variant) and score
+        search_urls: List[str] = []
+        for cand_t, cand_a in dedup_pairs[:3]:
+            if cand_a:
+                search_urls.append(
+                    f"https://lrclib.net/api/search?track_name={urllib.parse.quote(cand_t)}&artist_name={urllib.parse.quote(cand_a)}"
+                )
+                search_urls.append(f"https://lrclib.net/api/search?q={urllib.parse.quote(f'{cand_t} {cand_a}')}")
 
-        for q in queries:
-            search_url = f"https://lrclib.net/api/search?q={urllib.parse.quote(q)}"
+        for base_t in list(dict.fromkeys(title_candidates))[:2]:
+            search_urls.append(f"https://lrclib.net/api/search?q={urllib.parse.quote(base_t)}")
+            if zhconv is not None:
+                try:
+                    simp_t = zhconv.convert(base_t, "zh-hans")
+                    if simp_t and simp_t != base_t:
+                        search_urls.append(f"https://lrclib.net/api/search?q={urllib.parse.quote(simp_t)}")
+                except Exception:
+                    pass
+
+        search_urls = list(dict.fromkeys(search_urls))[:6]
+
+        collected: List[Dict[str, Any]] = []
+        seen_ids = set()
+
+        async def _fetch_search(s_url: str):
             try:
-                async with session.get(search_url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                async with session.get(s_url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
                     if resp.status == 200:
-                        items = await resp.json()
-                        if isinstance(items, list):
-                            for item in items:
-                                lyrics = (item.get("plainLyrics") or "").strip() or _clean_lrc(item.get("syncedLyrics"))
-                                if lyrics:
-                                    return lyrics
+                        data = await resp.json()
+                        return data if isinstance(data, list) else []
             except Exception:
                 pass
-        return None
+            return []
+
+        results_batches = await asyncio.gather(*[_fetch_search(u) for u in search_urls], return_exceptions=True)
+        for batch in results_batches:
+            if not isinstance(batch, list):
+                continue
+            for item in batch:
+                if not isinstance(item, dict):
+                    continue
+                item_id = item.get("id") or (item.get("trackName"), item.get("artistName"), item.get("duration"))
+                if item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+                collected.append(item)
+
+        def _score_candidate(item: Dict[str, Any]) -> Optional[tuple[int, str, Dict[str, Any]]]:
+            lyrics = _item_lyrics(item)
+            if not lyrics:
+                return None
+
+            raw_it_title = str(item.get("trackName") or item.get("name") or "").strip()
+            raw_it_artist = str(item.get("artistName") or "").strip()
+            stripped_it_title = re.sub(r"[\(\[（【].*?[\)\]）】]", "", raw_it_title).strip()
+            it_title_norm = self._normalize_cjk(stripped_it_title or raw_it_title)
+            it_title_full_norm = self._normalize_cjk(raw_it_title)
+            it_artist_norm = self._normalize_cjk(raw_it_artist)
+
+            title_score = 0
+            title_exact = False
+            for exp_t in expected_titles_norm:
+                if not exp_t or not it_title_norm:
+                    continue
+                if it_title_norm == exp_t or it_title_full_norm == exp_t:
+                    title_score = 115 if it_title_full_norm == exp_t else 100
+                    title_exact = True
+                    break
+                if len(exp_t) >= 2 and len(it_title_norm) >= 2 and (exp_t in it_title_norm or it_title_norm in exp_t):
+                    title_score = max(title_score, 50)
+            if title_score == 0:
+                return None
+
+            score = title_score
+            artist_matched = False
+            if artist_aliases_norm:
+                for exp_a in artist_aliases_norm:
+                    if not exp_a or not it_artist_norm:
+                        continue
+                    if exp_a == it_artist_norm or (len(exp_a) >= 2 and len(it_artist_norm) >= 2 and (exp_a in it_artist_norm or it_artist_norm in exp_a)):
+                        artist_matched = True
+                        break
+                if artist_matched:
+                    score += 120
+                else:
+                    score -= 80
+                    if it_title_full_norm != it_title_norm:
+                        score -= 20
+
+            item_dur = float(item.get("duration") or 0)
+            dur_close = False
+            dur_bad = False
+            if duration > 0 and item_dur > 0:
+                diff = abs(item_dur - duration)
+                if diff <= 3:
+                    score += 80
+                    dur_close = True
+                elif diff <= 8:
+                    score += 40
+                    dur_close = True
+                elif diff > 25:
+                    score -= 60
+                    dur_bad = True
+
+            if len(lyrics) > 40:
+                score += 5
+
+            if score < 0:
+                return None
+
+            if (artist_matched and not dur_bad) or (not artist_aliases_norm and title_exact and dur_close):
+                confidence = "high"
+            else:
+                confidence = "uncertain"
+
+            return (
+                score,
+                confidence,
+                {
+                    "lyrics": lyrics,
+                    "matched_title": raw_it_title or clean_title,
+                    "matched_artist": raw_it_artist or "Unknown",
+                    "confidence": confidence,
+                },
+            )
+
+        best_scored: Optional[tuple[int, str, Dict[str, Any]]] = None
+        for item in collected:
+            scored = _score_candidate(item)
+            if scored and (best_scored is None or scored[0] > best_scored[0]):
+                best_scored = scored
+
+        return best_scored[2] if best_scored else None
+
+    async def get_lyrics(self, title: str, artist: str = "", duration: int = 0) -> Optional[str]:
+        res = await self.get_lyrics_with_meta(title, artist, duration=duration)
+        return res["lyrics"] if res else None
 
     async def verify_cookies_task(self):
         if not getattr(self, "cookie_path", None):
