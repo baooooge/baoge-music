@@ -564,6 +564,7 @@ class MusicBot(commands.Bot):
                 return
             raw_active_count = self.get_active_playing_count()
             guild_count = len(self.guilds)
+            member_count = sum((g.member_count or 0) for g in self.guilds)
             now = time.time()
 
             if raw_active_count > 0:
@@ -583,9 +584,9 @@ class MusicBot(commands.Bot):
                     active_count = 0
 
             if active_count > 0:
-                text = f"/play | 正在 {active_count} 個伺服器播放音樂"
+                text = f"{active_count}播放中 | {guild_count}伺服器・{member_count:,}人"
             else:
-                text = f"/play | 服務於 {guild_count} 個伺服器"
+                text = f"/play | {guild_count}伺服器・{member_count:,}人"
 
             current_activity = getattr(self, "activity", None)
             needs_update = (

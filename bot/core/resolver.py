@@ -902,7 +902,7 @@ class UniversalResolver:
         embed_url = f"https://open.spotify.com/embed/{item_type}/{item_id}"
         self._debug_log(f"Processing Spotify item_type={item_type}, item_id={item_id}")
 
-        if self.spotify_client_id and self.spotify_client_secret:
+        if self.spotify_client_id and self.spotify_client_secret and item_type in ("track", "album", "episode"):
             try:
                 api_tracks = await self._resolve_spotify_api(item_type, item_id, canonical_url)
                 if api_tracks:

@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
@@ -28,4 +29,4 @@ if not exist "%~dp0Lavalink.jar" (
 )
 
 echo Starting BaoGe Lavalink 4.2 using "!JAVA_BIN!"...
-"!JAVA_BIN!" -Xms128m -Xmx512m -jar "%~dp0Lavalink.jar"
+"!JAVA_BIN!" -Xms128m -Xmx512m -XX:+UseZGC -Dfile.encoding=UTF-8 -Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8 -jar "%~dp0Lavalink.jar"
