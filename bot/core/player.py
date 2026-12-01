@@ -791,7 +791,7 @@ class GuildPlayer:
         self._consecutive_lavalink_failures: int = 0
         self._last_track_failed: bool = False
         self._track_ended_with_error: bool = False
-        self._active_playable_encoded: Optional[str] = None
+        self._active_playable_id: Optional[str] = None
         self._pending_seek_pos: Optional[int] = None
         self._pending_seek_at: float = 0.0
         self._disconnected_since: float = 0.0
@@ -977,8 +977,9 @@ class GuildPlayer:
         reason = str(getattr(payload, "reason", "")).lower()
         if reason == "replaced" or self.is_restarting_stream:
             return
-        payload_encoded = getattr(getattr(payload, "track", None), "encoded", None)
-        if self._active_playable_encoded and payload_encoded and payload_encoded != self._active_playable_encoded:
+        payload_id = getattr(getattr(payload, "track", None), "identifier", None)
+        active_id = getattr(self, "_active_playable_id", None)
+        if active_id and payload_id and str(payload_id) != str(active_id):
             return
         if reason in ("load_failed", "loadfailed") or getattr(self, "_last_track_failed", False):
             self._consecutive_lavalink_failures = getattr(self, "_consecutive_lavalink_failures", 0) + 1
@@ -2018,7 +2019,7 @@ class GuildPlayer:
                     if not next_item:
                         self.current = None
                         self.current_meta = None
-                        self._active_playable_encoded = None
+                        self._active_playable_id = None
                         self.queue_event.clear()
 
                 if not next_item:
@@ -2078,7 +2079,7 @@ class GuildPlayer:
                         self._consecutive_lavalink_failures = getattr(self, "_consecutive_lavalink_failures", 0) + 1
                         self.current = None
                         self.current_meta = None
-                        self._active_playable_encoded = None
+                        self._active_playable_id = None
                         if next_item.get("id"):
                             self._append_history({"id": next_item["id"]})
                         await asyncio.sleep(1.5)
@@ -2112,7 +2113,7 @@ class GuildPlayer:
                     start_off = float(self.current.get("start_offset") or next_item.get("start_offset") or 0.0)
                     self.track_start_time = time.time() - start_off
                     self.pause_time = 0.0
-                    self._active_playable_encoded = getattr(playable, "encoded", None)
+                    self._active_playable_id = getattr(playable, "identifier", None)
                     try:
                         await self.voice_client.play(
                             playable,
@@ -2127,7 +2128,7 @@ class GuildPlayer:
                         self._consecutive_lavalink_failures = getattr(self, "_consecutive_lavalink_failures", 0) + 1
                         self.current = None
                         self.current_meta = None
-                        self._active_playable_encoded = None
+                        self._active_playable_id = None
                         await asyncio.sleep(1.5)
                         continue
 
@@ -2141,7 +2142,25 @@ class GuildPlayer:
                     self.start_ticker()
                     if self.queue:
                         asyncio.create_task(self._pre_resolve_lavalink_next(self.queue[0]))
-                    await self.play_next_event.wait()
+                    stopped_ticks = 0
+                    while not self.play_next_event.is_set() and not self.bot.is_closed():
+                        try:
+                            await asyncio.wait_for(self.play_next_event.wait(), timeout=5.0)
+                            break
+                        except (asyncio.TimeoutError, TimeoutError):
+                            if not self.vc_is_connected():
+                                break
+                            if not self.vc_is_playing() and not self.vc_is_paused() and not self.is_restarting_stream:
+                                stopped_ticks += 1
+                                if stopped_ticks >= 2:
+                                    logging.getLogger("discord.player").warning(
+                                        "Lavalink watchdog recovered stalled track_end in guild %s",
+                                        self.guild_id,
+                                    )
+                                    break
+                            else:
+                                stopped_ticks = 0
+                    self._active_playable_id = None
 
                     if (
                         getattr(self, "_track_ended_with_error", False)

@@ -1904,8 +1904,8 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
                 p._panel_lock = asyncio.Lock()
             if not hasattr(p, "_seek_lock") or p._seek_lock is None:
                 p._seek_lock = asyncio.Lock()
-            if not hasattr(p, "_active_playable_encoded"):
-                p._active_playable_encoded = None
+            if not hasattr(p, "_active_playable_id"):
+                p._active_playable_id = None
             if not hasattr(p, "_pending_seek_pos"):
                 p._pending_seek_pos = None
                 p._pending_seek_at = 0.0
