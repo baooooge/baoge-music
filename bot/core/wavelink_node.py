@@ -44,6 +44,7 @@ class WavelinkManager:
         self.node_uri = "http://lavalink:2333"
         self.node_password = "youshallnotpass"
         self.node: Optional[wavelink.Node] = None
+        self._reconnect_task: Optional[asyncio.Task] = None
         self._refresh_config()
 
     def _refresh_config(self):
@@ -99,7 +100,7 @@ class WavelinkManager:
             await self._close_all_pool_nodes(extra_nodes=[node])
             raise
 
-    async def connect_node(self) -> Optional[wavelink.Node]:
+    async def connect_node(self, attempts: int = 3, retry_delay: float = 2.0) -> Optional[wavelink.Node]:
         self._refresh_config()
         if not self.enabled:
             return None
@@ -108,20 +109,59 @@ class WavelinkManager:
         if not os.path.exists("/.dockerenv") and "://lavalink:" in self.node_uri:
             uris.append(self.node_uri.replace("://lavalink:", "://127.0.0.1:", 1))
 
-        for uri in uris:
-            try:
-                node = await self._try_connect_uri(uri)
-                self.node = node
-                self.node_uri = uri
-                logger.info("Successfully connected to Lavalink node: %s", uri)
-                return node
-            except Exception as e:
-                logger.warning("Failed to connect to Lavalink node (%s): %s", uri, e)
-                await self._close_all_pool_nodes()
-                self.node = None
+        total_attempts = max(1, int(attempts))
+        for attempt in range(total_attempts):
+            for uri in uris:
+                try:
+                    node = await self._try_connect_uri(uri)
+                    self.node = node
+                    self.node_uri = uri
+                    logger.info("Successfully connected to Lavalink node: %s", uri)
+                    return node
+                except Exception as e:
+                    logger.warning("Failed to connect to Lavalink node (%s): %s", uri, e)
+                    await self._close_all_pool_nodes()
+                    self.node = None
+            if attempt + 1 < total_attempts and retry_delay > 0:
+                await asyncio.sleep(retry_delay)
         return None
 
+    def start_reconnect_loop(self, on_connected=None, interval: float = 10.0):
+        self._refresh_config()
+        if not self.enabled:
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+
+        async def _loop():
+            while not self.bot.is_closed():
+                try:
+                    await asyncio.sleep(interval)
+                    if self.bot.is_closed() or not self.enabled:
+                        break
+                    if not self.is_connected():
+                        node = await self.connect_node(attempts=1)
+                        if node is not None and self.is_connected() and on_connected is not None:
+                            try:
+                                await on_connected()
+                            except Exception:
+                                pass
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    pass
+
+        self._reconnect_task = asyncio.create_task(_loop())
+
     async def close(self):
+        task = getattr(self, "_reconnect_task", None)
+        self._reconnect_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
         await self._close_all_pool_nodes()
         self.node = None
 

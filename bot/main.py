@@ -536,17 +536,23 @@ class MusicBot(commands.Bot):
                 print(f"Command sync failed: {e}")
         else:
             print("Commands up to date. Skipped sync to prevent Gateway rate-limits.")
-        await self.wavelink_manager.connect_node()
+        await self.wavelink_manager.connect_node(attempts=3, retry_delay=2.0)
         if self.wavelink_manager.node is not None and not self.wavelink_manager.is_connected():
             for _ in range(20):
                 if self.wavelink_manager.is_connected():
                     break
                 await asyncio.sleep(0.1)
-        if self.wavelink_manager.is_connected():
-            await self.audio_bridge.start()
+
+        async def _on_lavalink_connected():
+            if hasattr(self, "audio_bridge") and self.audio_bridge and not self.audio_bridge.is_running:
+                await self.audio_bridge.start()
             print(f"Audio Backend: Lavalink 4.2+ ({self.wavelink_manager.node_uri}) + AudioBridge")
+
+        if self.wavelink_manager.is_connected():
+            await _on_lavalink_connected()
         else:
-            print("Audio Backend: Standalone FFmpeg")
+            print("Audio Backend: Standalone FFmpeg (Lavalink auto-reconnect active)")
+        self.wavelink_manager.start_reconnect_loop(on_connected=_on_lavalink_connected)
         self.entitlement_manager.start_reconciliation()
 
     @staticmethod
@@ -1869,6 +1875,8 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
         EQ_LABELS = core.player.EQ_LABELS
         if getattr(bot_instance, "wavelink_manager", None) is not None:
             bot_instance.wavelink_manager.__class__ = WavelinkManager
+            if not hasattr(bot_instance.wavelink_manager, "_reconnect_task"):
+                bot_instance.wavelink_manager._reconnect_task = None
         old_resolver = getattr(bot_instance, "resolver", None)
         bot_instance.resolver = UniversalResolver()
         if hasattr(bot_instance, "_setup_resolver_alert"):
