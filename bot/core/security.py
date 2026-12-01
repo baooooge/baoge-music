@@ -58,15 +58,15 @@ class SecurityGateway:
                 return False, penalty_remaining
             strike_count = 0
 
-        last_time = self._user_last_action.get(key, 0.0)
-        elapsed = now - last_time
-
-        if elapsed < window:
-            strike_count += 1
-            self._spam_strike[user_id] = (now, strike_count)
-            if len(self._spam_strike) > 5000:
-                self._spam_strike.pop(next(iter(self._spam_strike)), None)
-            return False, window - elapsed
+        last_time = self._user_last_action.get(key)
+        if last_time is not None:
+            elapsed = now - last_time
+            if elapsed < window:
+                strike_count += 1
+                self._spam_strike[user_id] = (now, strike_count)
+                if len(self._spam_strike) > 5000:
+                    self._spam_strike.pop(next(iter(self._spam_strike)), None)
+                return False, window - elapsed
 
         self._user_last_action[key] = now
         if len(self._user_last_action) > 10000:
@@ -85,9 +85,19 @@ class SecurityGateway:
 
     def validate_url(self, url: str) -> Tuple[bool, Optional[str]]:
         try:
+            if not url or "\\" in url or any(c.isspace() for c in url):
+                return False, "INVALID_CHARACTERS"
             parsed = urlparse(url)
             if parsed.scheme not in ("http", "https"):
                 return False, "INVALID_SCHEME"
+            if parsed.username or parsed.password or "@" in parsed.netloc:
+                return False, "USERINFO_NOT_ALLOWED"
+            try:
+                port = parsed.port
+            except ValueError:
+                return False, "INVALID_PORT"
+            if port not in (None, 80, 443):
+                return False, "DISALLOWED_PORT"
             netloc = (parsed.hostname or "").lower()
             if not netloc:
                 return False, "EMPTY_HOST"

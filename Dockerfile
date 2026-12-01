@@ -17,6 +17,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+RUN useradd --create-home --shell /bin/bash botuser && \
+    mkdir -p /app/data /app/uploads && \
+    chown -R botuser:botuser /app
+
+COPY --chown=botuser:botuser bot/ ./bot/
+
+USER botuser
 
 CMD ["python", "bot/main.py"]

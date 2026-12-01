@@ -64,8 +64,23 @@ logging.getLogger("discord.app_commands.tree").addFilter(DiscordTimingNoiseFilte
 LOCALES_DIR = "/app/bot/locales" if os.path.exists("/app/bot/locales") else os.path.join(os.path.dirname(__file__), "locales")
 COMMANDS_HASH_FILE = "/app/bot/.commands_hash" if os.path.exists("/app/bot") else os.path.join(os.path.dirname(__file__), ".commands_hash")
 GUILD_CMDS_CLEARED_FILE = os.path.join("/app/data" if os.path.exists("/app/data") else "data", ".guild_cmds_cleared")
-SUPPORT_GUILD_ID = int(os.getenv("SUPPORT_GUILD_ID", 1039860460389941338))
-ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID", 1473748279627092094))
+
+
+def _env_int(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    raw = raw.strip()
+    if not raw:
+        return 0
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+SUPPORT_GUILD_ID = _env_int("SUPPORT_GUILD_ID", 1039860460389941338)
+ALERT_CHANNEL_ID = _env_int("ALERT_CHANNEL_ID", 1473748279627092094)
 SUPPORT_INVITE_URL = os.getenv("SUPPORT_INVITE_URL", "https://discord.com/invite/92BB9zGRmS")
 OFFICIAL_WEBSITE_URL = os.getenv("OFFICIAL_WEBSITE_URL", "https://musicbot.bybaoge.com/")
 DONATE_URL = os.getenv("DONATE_URL", "https://donate.bybaoge.com/")
@@ -109,23 +124,37 @@ async def check_official_guild_membership(bot: commands.Bot, user_id: int) -> bo
             is_owner = True
 
     if not is_owner:
-        return await fut
+        return await asyncio.shield(fut)
 
+    cached_entry = _MEMBERSHIP_CACHE.get(user_id)
     try:
         official_guild = bot.get_guild(SUPPORT_GUILD_ID)
         if not official_guild:
             try:
                 official_guild = await bot.fetch_guild(SUPPORT_GUILD_ID)
+            except discord.NotFound:
+                _MEMBERSHIP_CACHE[user_id] = (now, False)
+                _evict_membership_cache()
+                _set_auth_result(fut, user_id, False)
+                return False
             except Exception:
-                _set_auth_result(fut, user_id, True)
-                return True
+                fallback = cached_entry[1] if cached_entry is not None else True
+                _set_auth_result(fut, user_id, fallback)
+                return fallback
 
         member = official_guild.get_member(user_id)
         if not member:
             try:
                 member = await official_guild.fetch_member(user_id)
+            except discord.NotFound:
+                _MEMBERSHIP_CACHE[user_id] = (now, False)
+                _evict_membership_cache()
+                _set_auth_result(fut, user_id, False)
+                return False
             except Exception:
-                member = None
+                fallback = cached_entry[1] if cached_entry is not None else True
+                _set_auth_result(fut, user_id, fallback)
+                return fallback
 
         is_member = member is not None
         _MEMBERSHIP_CACHE[user_id] = (now, is_member)
@@ -133,8 +162,9 @@ async def check_official_guild_membership(bot: commands.Bot, user_id: int) -> bo
         _set_auth_result(fut, user_id, is_member)
         return is_member
     except Exception:
-        _set_auth_result(fut, user_id, True)
-        return True
+        fallback = cached_entry[1] if cached_entry is not None else True
+        _set_auth_result(fut, user_id, fallback)
+        return fallback
     finally:
         if not fut.done():
             fut.set_result(True)
@@ -314,12 +344,24 @@ class MusicBot(commands.Bot):
         orig = getattr(error, "original", error)
         if isinstance(orig, (discord.NotFound, discord.HTTPException)) and getattr(orig, "code", None) in (10062, 40060):
             return
+        logging.getLogger("discord.app_commands.tree").exception(
+            "App command error in %s",
+            getattr(getattr(interaction, "command", None), "name", "unknown"),
+            exc_info=orig,
+        )
+        loc = self.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+        err_msgs = {
+            "zh_TW": "執行指令時發生內部錯誤，請稍後再試。",
+            "zh_CN": "执行指令时发生内部错误，请稍后再试。",
+            "en_US": "An internal error occurred while executing this command. Please try again later.",
+            "ja_JP": "コマンドの実行中に内部エラーが発生しました。しばらくしてからもう一度お試しください。",
+        }
+        msg_text = err_msgs.get(loc, err_msgs["en_US"])
         try:
-            err_text = str(orig or error)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"Error: {err_text}", ephemeral=True)
+                await interaction.response.send_message(msg_text, ephemeral=True)
             else:
-                await interaction.followup.send(f"Error: {err_text}", ephemeral=True)
+                await interaction.followup.send(msg_text, ephemeral=True)
         except Exception:
             pass
 
@@ -354,21 +396,25 @@ class MusicBot(commands.Bot):
             except Exception:
                 channel = None
 
-        if channel and channel.permissions_for(guild.me).send_messages:
-            embed = discord.Embed(
-                title="System Alert",
-                description=message,
-                color=0xE74C3C,
-                timestamp=discord.utils.utcnow()
-            )
-            embed.set_footer(text="BaoGe Music Core Monitor")
-            try:
-                await channel.send(embed=embed)
-            except Exception:
-                pass
+        if channel:
+            perms = channel.permissions_for(guild.me)
+            if perms.view_channel and perms.send_messages and perms.embed_links:
+                embed = discord.Embed(
+                    title="System Alert",
+                    description=message,
+                    color=0xE74C3C,
+                    timestamp=discord.utils.utcnow()
+                )
+                embed.set_footer(text="BaoGe Music Core Monitor")
+                try:
+                    await channel.send(embed=embed)
+                except Exception:
+                    pass
 
     async def close(self):
         save_playback_state(self)
+        if hasattr(self, "voice_reaper") and self.voice_reaper:
+            self.voice_reaper.cancel_all()
         if self.watcher_task and not self.watcher_task.done():
             self.watcher_task.cancel()
         if self.status_task and not self.status_task.done():
@@ -417,7 +463,7 @@ class MusicBot(commands.Bot):
                             try:
                                 current_mtime = os.path.getmtime(fp)
                                 prev_mtime = mtimes.get(fp)
-                                if prev_mtime is not None and (current_mtime - prev_mtime > 3.0):
+                                if prev_mtime is not None and abs(current_mtime - prev_mtime) > 0.001:
                                     if d == LOCALES_DIR or f in hot_reloadable_core:
                                         hot_changed.append(f)
                                     else:
@@ -645,11 +691,15 @@ class MusicBot(commands.Bot):
                 pass
 
         target_channel = None
-        if guild.system_channel and guild.system_channel.permissions_for(guild.me).send_messages:
+        def _can_send_embed(ch) -> bool:
+            perms = ch.permissions_for(guild.me)
+            return bool(perms.view_channel and perms.send_messages and perms.embed_links)
+
+        if guild.system_channel and _can_send_embed(guild.system_channel):
             target_channel = guild.system_channel
         else:
             candidates = ["公告", "general", "一般", "chat", "大廳", "聊天", "welcome", "雑談", "メイン"]
-            sendable = [c for c in guild.text_channels if c.permissions_for(guild.me).send_messages]
+            sendable = [c for c in guild.text_channels if _can_send_embed(c)]
             for pattern in candidates:
                 for c in sendable:
                     if pattern in c.name.lower():
@@ -719,7 +769,7 @@ class MusicBot(commands.Bot):
         await self.update_presence_now(force=True)
         if not self.status_task or self.status_task.done():
             self.status_task = asyncio.create_task(self.dynamic_presence_loop())
-        if not self.watcher_task and os.getenv("ENABLE_AUTO_RELOAD", "0") == "1":
+        if (not self.watcher_task or self.watcher_task.done()) and os.getenv("ENABLE_AUTO_RELOAD", "0") == "1":
             self.watcher_task = asyncio.create_task(self.auto_hot_reload_loop())
         if not self._initialized:
             self._initialized = True
@@ -749,6 +799,8 @@ class MusicBot(commands.Bot):
         asyncio.create_task(self.update_presence_now(force=True))
 
     async def on_guild_remove(self, guild: discord.Guild):
+        if hasattr(self, "voice_reaper") and self.voice_reaper:
+            self.voice_reaper.cancel_timer(guild.id)
         player = self.players.pop(guild.id, None)
         if player:
             if hasattr(player, "disconnect_voice"):
@@ -762,6 +814,7 @@ class MusicBot(commands.Bot):
     async def on_member_join(self, member: discord.Member):
         if member.guild.id == SUPPORT_GUILD_ID:
             _MEMBERSHIP_CACHE[member.id] = (time.time(), True)
+            _evict_membership_cache()
 
     async def on_member_remove(self, member: discord.Member):
         if member.guild.id == SUPPORT_GUILD_ID:
@@ -772,13 +825,35 @@ class MusicBot(commands.Bot):
     async def on_member_update(self, before: discord.Member, after: discord.Member):
         if after.guild.id == SUPPORT_GUILD_ID:
             _MEMBERSHIP_CACHE[after.id] = (time.time(), True)
+            _evict_membership_cache()
             if hasattr(self, "entitlement_manager"):
                 await self.entitlement_manager.handle_member_update(before, after)
 
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        guild = member.guild
+        if self.user and member.id == self.user.id and before.channel is not None and after.channel is None:
+            self.voice_reaper.cancel_timer(guild.id)
+            async def _graceful_kicked_cleanup(target_guild: discord.Guild):
+                await asyncio.sleep(5.0)
+                vc_now = target_guild.voice_client
+                if vc_now and getattr(vc_now, "channel", None):
+                    return
+                gp = self.players.get(target_guild.id)
+                if gp and gp.voice_client is not None and not gp.vc_is_connected():
+                    if hasattr(gp, "clear_panel_buttons"):
+                        await gp.clear_panel_buttons()
+                    gp.voice_client = None
+                    gp.destroy()
+                    if self.players.get(target_guild.id) is gp:
+                        self.players.pop(target_guild.id, None)
+            asyncio.create_task(_graceful_kicked_cleanup(guild))
+            return
+
         async def _disconnect_cb(guild: discord.Guild):
             p = self.players.pop(guild.id, None)
             if p:
+                if hasattr(p, "clear_panel_buttons"):
+                    await p.clear_panel_buttons()
                 p.stop_current()
                 await p.disconnect_voice()
                 p.destroy()
@@ -880,8 +955,10 @@ async def sync(ctx: commands.Context, scope: str = "guild"):
         pass
     await status_msg.edit(content=f"Synced {len(global_synced)} global commands; cleared duplicate guild commands in {cleared} guild(s).")
 
-def check_voice_control_permission(interaction: discord.Interaction, player: GuildPlayer) -> tuple[bool, Optional[str]]:
+def check_voice_control_permission(interaction: discord.Interaction, player: Optional[GuildPlayer]) -> tuple[bool, Optional[str]]:
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    if player is None:
+        return True, None
     if interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
     if not player.voice_client or not player.voice_client.channel:
@@ -900,10 +977,21 @@ def check_voice_control_permission(interaction: discord.Interaction, player: Gui
         return False, msgs.get(loc, "You must be in the same voice channel.")
     return True, None
 
+
+_AUTOCOMPLETE_THROTTLE: Dict[int, float] = {}
+
+
 async def play_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    clean = (current or "").strip()
-    if not clean or len(clean) < 2 or clean.startswith("http://") or clean.startswith("https://"):
+    clean = (current or "").strip()[:100]
+    if not clean or len(clean) < 2 or clean.startswith(("http://", "https://")):
         return []
+    now_m = time.monotonic()
+    last_t = _AUTOCOMPLETE_THROTTLE.get(interaction.user.id, 0.0)
+    if (now_m - last_t) < 0.5:
+        return []
+    _AUTOCOMPLETE_THROTTLE[interaction.user.id] = now_m
+    if len(_AUTOCOMPLETE_THROTTLE) > 5000:
+        _AUTOCOMPLETE_THROTTLE.pop(next(iter(_AUTOCOMPLETE_THROTTLE)), None)
     try:
         suggestions = await asyncio.wait_for(bot.resolver.get_search_suggestions(clean), timeout=0.8)
         return [app_commands.Choice(name=s[:100], value=s[:100]) for s in suggestions[:5]]
@@ -915,26 +1003,41 @@ async def play_autocomplete(interaction: discord.Interaction, current: str) -> l
 @app_commands.describe(search=T("Track title or supported URL (YouTube, Spotify, StreetVoice, etc.)", "arg_search"))
 @app_commands.autocomplete(search=play_autocomplete)
 async def play(interaction: discord.Interaction, search: str):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+
+    cooldown_ok, remaining = bot.security_gateway.enforce_cooldown(interaction.user.id, action_type="play", window=2.5)
+    if not cooldown_ok:
+        return await interaction.response.send_message(bot.i18n.get("RATE_LIMITED", loc, time=f"{remaining:.1f}"), ephemeral=True)
+
+    search = bot.security_gateway.sanitize_and_truncate(search)
+    if not search:
+        return await interaction.response.send_message(bot.i18n.get("NO_AUDIO_FOUND", loc), ephemeral=True)
+
+    if bot.security_gateway.is_url(search):
+        is_allowed, _ = bot.security_gateway.validate_url(search)
+        if not is_allowed:
+            return await interaction.response.send_message(bot.i18n.get("INVALID_URL_DOMAIN", loc), ephemeral=True)
+
+    if not interaction.user.voice or not interaction.user.voice.channel:
+        return await interaction.response.send_message(bot.i18n.get("JOIN_VOICE_FIRST", loc), ephemeral=True)
+
+    voice_channel = interaction.user.voice.channel
+    guild_me = interaction.guild.me
+    if guild_me:
+        perms = voice_channel.permissions_for(guild_me)
+        if not perms.connect:
+            return await interaction.response.send_message(bot.i18n.get("VOICE_NO_PERM_CONNECT", loc), ephemeral=True)
+        if not perms.speak:
+            return await interaction.response.send_message(bot.i18n.get("VOICE_NO_PERM_SPEAK", loc), ephemeral=True)
+        if voice_channel.user_limit and len(voice_channel.members) >= voice_channel.user_limit and not perms.move_members:
+            return await interaction.response.send_message(bot.i18n.get("VOICE_CHANNEL_FULL", loc), ephemeral=True)
+
     try:
         await interaction.response.defer()
     except (discord.NotFound, discord.HTTPException) as ex:
         if getattr(ex, "code", None) in (10062, 40060):
             return
         raise
-    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-
-    cooldown_ok, remaining = bot.security_gateway.enforce_cooldown(interaction.user.id, action_type="play", window=2.5)
-    if not cooldown_ok:
-        return await interaction.followup.send(bot.i18n.get("RATE_LIMITED", loc, time=f"{remaining:.1f}"), ephemeral=True)
-
-    search = bot.security_gateway.sanitize_and_truncate(search)
-    if not search:
-        return await interaction.followup.send(bot.i18n.get("NO_AUDIO_FOUND", loc), ephemeral=True)
-
-    if bot.security_gateway.is_url(search):
-        is_allowed, _ = bot.security_gateway.validate_url(search)
-        if not is_allowed:
-            return await interaction.followup.send(bot.i18n.get("INVALID_URL_DOMAIN", loc), ephemeral=True)
 
     is_member, is_patron = await asyncio.gather(
         check_official_guild_membership(bot, interaction.user.id),
@@ -950,21 +1053,7 @@ async def play(interaction: discord.Interaction, search: str):
         view.add_item(discord.ui.Button(label=bot.i18n.get("BTN_COMMUNITY", loc), url=SUPPORT_INVITE_URL, style=discord.ButtonStyle.link))
         view.add_item(discord.ui.Button(label=bot.i18n.get("BTN_WEBSITE", loc), url=OFFICIAL_WEBSITE_URL, style=discord.ButtonStyle.link))
         view.add_item(discord.ui.Button(label=bot.i18n.get("BTN_DONATE", loc), url=DONATE_URL, style=discord.ButtonStyle.link))
-        return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-
-    if not interaction.user.voice or not interaction.user.voice.channel:
-        return await interaction.followup.send(bot.i18n.get("JOIN_VOICE_FIRST", loc))
-
-    voice_channel = interaction.user.voice.channel
-    guild_me = interaction.guild.me
-    if guild_me:
-        perms = voice_channel.permissions_for(guild_me)
-        if not perms.connect:
-            return await interaction.followup.send(bot.i18n.get("VOICE_NO_PERM_CONNECT", loc), ephemeral=True)
-        if not perms.speak:
-            return await interaction.followup.send(bot.i18n.get("VOICE_NO_PERM_SPEAK", loc), ephemeral=True)
-        if voice_channel.user_limit and len(voice_channel.members) >= voice_channel.user_limit and not perms.move_members:
-            return await interaction.followup.send(bot.i18n.get("VOICE_CHANNEL_FULL", loc), ephemeral=True)
+        return await interaction.followup.send(embed=embed, view=view)
 
     player = bot.get_player(interaction.guild_id)
     if interaction.guild_id not in bot.guild_locales:
@@ -975,9 +1064,9 @@ async def play(interaction: discord.Interaction, search: str):
     quota_ok, quota_err = bot.security_gateway.check_queue_quota(len(player.queue), user_tracks, is_patron)
     if not quota_ok:
         if quota_err == "GUILD_QUEUE_FULL":
-            return await interaction.followup.send(bot.i18n.get("SERVER_QUEUE_FULL", loc), ephemeral=True)
+            return await interaction.followup.send(bot.i18n.get("SERVER_QUEUE_FULL", loc))
         limit_val = 200 if is_patron else 100
-        return await interaction.followup.send(bot.i18n.get("USER_QUOTA_REACHED", loc, limit=limit_val), ephemeral=True)
+        return await interaction.followup.send(bot.i18n.get("USER_QUOTA_REACHED", loc, limit=limit_val))
 
     async def _connect_vc(target_channel):
         if bot.wavelink_manager.is_connected() and wavelink is not None:
@@ -1085,7 +1174,9 @@ async def play(interaction: discord.Interaction, search: str):
         guild_remain = max(0, 500 - current_len)
         allowance = min(user_remain, guild_remain)
         if allowance <= 0:
-            return await interaction.followup.send(bot.i18n.get("USER_QUOTA_REACHED", loc, limit=max_limit), ephemeral=True)
+            if guild_remain <= 0:
+                return await interaction.followup.send(bot.i18n.get("SERVER_QUEUE_FULL", loc))
+            return await interaction.followup.send(bot.i18n.get("USER_QUOTA_REACHED", loc, limit=max_limit))
 
         tracks = tracks[:allowance]
         is_playing = (player.current is not None or bool(player.queue))
@@ -1113,10 +1204,12 @@ async def _set_language_handler(interaction: discord.Interaction, lang: app_comm
     bot.guild_locales[interaction.guild_id] = lang.value
     bot.save_guild_locales()
     msg = bot.i18n.get("LANG_SWITCHED", lang.value)
-    player = bot.get_player(interaction.guild_id)
-    player._detected_locale = lang.value
+    player = bot.players.get(interaction.guild_id)
+    if player is not None:
+        player._detected_locale = lang.value
     await interaction.response.send_message(msg)
-    await player.update_panel_inplace(force=True)
+    if player is not None:
+        await player.update_panel_inplace(force=True)
 
 @bot.tree.command(name="language", description=T("Set the server display language", "cmd_language"))
 @app_commands.guild_only()
@@ -1147,7 +1240,10 @@ async def lg(interaction: discord.Interaction, lang: app_commands.Choice[str]):
 @bot.tree.command(name="previous", description=T("Play the previous track", "cmd_previous"))
 @app_commands.guild_only()
 async def previous(interaction: discord.Interaction):
-    player = bot.get_player(interaction.guild_id)
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    player = bot.players.get(interaction.guild_id)
+    if not player or not player.voice_client:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
@@ -1158,34 +1254,53 @@ async def previous(interaction: discord.Interaction):
 @app_commands.describe(timestamp=T("Target timestamp, e.g. 1:30 or 90", "arg_timestamp"))
 async def seek(interaction: discord.Interaction, timestamp: str):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player or not player.current:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
-    if not player.current:
-        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
+    if player.current.get("is_live"):
+        live_msgs = {
+            "zh_TW": "直播串流不支援進度跳轉。",
+            "zh_CN": "直播流不支持进度跳转。",
+            "en_US": "Live streams cannot be seeked.",
+            "ja_JP": "ライブ配信はシークできません。",
+        }
+        return await interaction.response.send_message(live_msgs.get(loc, "Live stream."), ephemeral=True)
 
+    ts = (timestamp or "").strip()
     seconds = 0
-    if ":" in timestamp:
-        parts = timestamp.split(":")
-        try:
-            if len(parts) == 2:
-                seconds = int(parts[0]) * 60 + int(parts[1])
-            elif len(parts) == 3:
-                seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-            else:
+    if ":" in ts:
+        parts = [p.strip() for p in ts.split(":")]
+        if not all(p.isdigit() for p in parts):
+            return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_TIMESTAMP", loc), ephemeral=True)
+        nums = [int(p) for p in parts]
+        if len(nums) == 2:
+            if nums[1] >= 60:
                 return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_TIMESTAMP", loc), ephemeral=True)
-        except ValueError:
+            seconds = nums[0] * 60 + nums[1]
+        elif len(nums) == 3:
+            if nums[1] >= 60 or nums[2] >= 60:
+                return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_TIMESTAMP", loc), ephemeral=True)
+            seconds = nums[0] * 3600 + nums[1] * 60 + nums[2]
+        else:
             return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_TIMESTAMP", loc), ephemeral=True)
     else:
-        try:
-            seconds = int(timestamp)
-        except ValueError:
+        if not ts.isdigit():
             return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_SECONDS", loc), ephemeral=True)
+        seconds = int(ts)
 
+    dur = int(player.current.get("duration") or 0)
+    if dur > 0:
+        seconds = min(seconds, max(0, dur - 1))
     seconds = max(0, seconds)
+    try:
+        await interaction.response.defer()
+    except (discord.NotFound, discord.HTTPException):
+        return
     await player.seek(seconds)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         bot.i18n.get("CMD_SEEKED", loc, timestamp=f"{seconds // 60:02d}:{seconds % 60:02d}")
     )
 
@@ -1198,14 +1313,16 @@ async def seek(interaction: discord.Interaction, timestamp: str):
 ])
 async def autoleave(interaction: discord.Interaction, mode: Optional[app_commands.Choice[str]] = None):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player or not player.voice_client:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     if interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     target_auto_disconnect = (mode.value == "on") if mode is not None else (not player.auto_disconnect)
-    if not target_auto_disconnect and player.auto_disconnect:
+    if not target_auto_disconnect:
         is_patron = await bot.entitlement_manager.can_use_247(interaction.user.id)
         if not is_patron:
             embed = discord.Embed(
@@ -1218,6 +1335,17 @@ async def autoleave(interaction: discord.Interaction, mode: Optional[app_command
             return await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
     player.auto_disconnect = target_auto_disconnect
     player.mode_247_enabled_by = interaction.user.id if not player.auto_disconnect else None
+    if player.auto_disconnect and getattr(player.voice_client, "channel", None) and hasattr(bot, "voice_reaper"):
+        if bot.voice_reaper.is_channel_empty(player.voice_client.channel):
+            async def _dc(g: discord.Guild):
+                p = bot.players.pop(g.id, None)
+                if p:
+                    if hasattr(p, "clear_panel_buttons"):
+                        await p.clear_panel_buttons()
+                    p.stop_current()
+                    await p.disconnect_voice()
+                    p.destroy()
+            bot.voice_reaper.schedule_reap(interaction.guild, _dc)
     status = bot.i18n.get("STATUS_ON", loc) if player.auto_disconnect else bot.i18n.get("MODE_OFF", loc)
     auto_leave_label = bot.i18n.get("PANEL_AUTODISCONNECT", loc)
     await interaction.response.send_message(f"{auto_leave_label}: {status}")
@@ -1226,7 +1354,10 @@ async def autoleave(interaction: discord.Interaction, mode: Optional[app_command
 @bot.tree.command(name="skip", description=T("Skip the current track (supports voting)", "cmd_skip"))
 @app_commands.guild_only()
 async def skip(interaction: discord.Interaction):
-    player = bot.get_player(interaction.guild_id)
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    player = bot.players.get(interaction.guild_id)
+    if not player:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
@@ -1237,24 +1368,46 @@ async def skip(interaction: discord.Interaction):
 @app_commands.describe(index=T("Queue track number (starting from 1)", "arg_index"))
 async def skipto(interaction: discord.Interaction, index: int):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
+
+    vc_ch = getattr(player.voice_client, "channel", None) if player.voice_client else None
+    listeners = [m for m in vc_ch.members if not m.bot] if vc_ch else []
+    if len(listeners) > 1:
+        user_perms = getattr(interaction.user, "guild_permissions", None)
+        is_admin = bool(user_perms and (user_perms.manage_guild or user_perms.administrator))
+        is_owner = (interaction.user.id == getattr(bot, "owner_id", None)) or (interaction.user.id in (getattr(bot, "owner_ids", None) or ()))
+        is_requester = bool(player.current_meta and interaction.user.id == player.current_meta.get("requester_id"))
+        if not (is_admin or is_owner or is_requester):
+            denied_msgs = {
+                "zh_TW": "多人收聽時，僅管理員或當前曲目點播者可直接使用跳轉指令。",
+                "zh_CN": "多人收听时，仅管理员或当前曲目点播者可直接使用跳转指令。",
+                "en_US": "When multiple listeners are present, only admins or the track requester can use /skipto.",
+                "ja_JP": "複数人がリスニング中は、管理者またはリクエスト者のみ /skipto を使用できます。",
+            }
+            return await interaction.response.send_message(denied_msgs.get(loc, "Permission denied."), ephemeral=True)
+
     async with player.lock:
         if not player.queue or index < 1 or index > len(player.queue):
             return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_INDEX", loc), ephemeral=True)
-        player.queue = player.queue[index - 1:]
+        del player.queue[:index - 1]
         if player.loop_mode == "single":
             player.loop_mode = "off"
         player.stop_current()
+    player.ensure_audio_task()
     await interaction.response.send_message(bot.i18n.get("CMD_SKIPPED_TO", loc, index=index))
 
 @bot.tree.command(name="pause", description=T("Pause playback", "cmd_pause"))
 @app_commands.guild_only()
 async def pause(interaction: discord.Interaction):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
@@ -1268,7 +1421,9 @@ async def pause(interaction: discord.Interaction):
 @app_commands.guild_only()
 async def resume(interaction: discord.Interaction):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NOT_PAUSED", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
@@ -1282,47 +1437,70 @@ async def resume(interaction: discord.Interaction):
 @app_commands.guild_only()
 async def stop(interaction: discord.Interaction):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player:
+        g_vc = interaction.guild.voice_client if interaction.guild else None
+        if g_vc:
+            try:
+                await g_vc.disconnect(force=True)
+            except Exception:
+                pass
+            return await interaction.response.send_message(bot.i18n.get("CMD_STOPPED", loc))
+        return await interaction.response.send_message(bot.i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
+    await interaction.response.send_message(bot.i18n.get("CMD_STOPPED", loc))
     async with player.lock:
         player.autoplay = False
         player.loop_mode = "off"
         player.stop_ticker()
-        player.destroy()
-    bot.players.pop(interaction.guild_id, None)
-    await interaction.response.send_message(bot.i18n.get("CMD_STOPPED", loc))
+    await player.clear_panel_buttons()
     await player.disconnect_voice()
+    player.destroy()
+    if bot.players.get(interaction.guild_id) is player:
+        bot.players.pop(interaction.guild_id, None)
+    g_vc = interaction.guild.voice_client if interaction.guild else None
+    if g_vc:
+        try:
+            await g_vc.disconnect(force=True)
+        except Exception:
+            pass
 
 @bot.tree.command(name="queue", description=T("View the current playback queue", "cmd_queue"))
 @app_commands.guild_only()
 async def queue(interaction: discord.Interaction):
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    if interaction.guild_id not in bot.guild_locales:
+    if player is not None and interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
-    paginator = QueuePaginator(player.queue, player.current, locale=loc)
+    paginator = QueuePaginator(player.queue if player else [], player.current if player else None, locale=loc)
     await interaction.response.send_message(embed=paginator.make_embed(), view=paginator)
 
 @bot.tree.command(name="nowplaying", description=T("Show details for the currently playing track", "cmd_nowplaying"))
 @app_commands.guild_only()
 async def nowplaying(interaction: discord.Interaction):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
-    if not player.current:
+    player = bot.players.get(interaction.guild_id)
+    if not player or not player.current:
         return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     if interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
+    curr = player.current
+    safe_title = str(curr.get("title") or "Unknown").replace("[", "\\[").replace("]", "\\]")
+    web_url = str(curr.get("webpage_url") or "")
+    desc = f"[{safe_title}]({web_url})" if web_url.startswith("http") else safe_title
     embed = discord.Embed(
         title=bot.i18n.get("PANEL_TITLE", loc),
-        description=f"[{player.current['title']}]({player.current['webpage_url']})",
+        description=desc[:4000],
         color=0x3498db
     )
-    embed.set_thumbnail(url=player.current.get("thumbnail", ""))
-    dur_sec = int(player.current.get("duration") or 0)
-    duration = bot.i18n.get("PANEL_LIVE", loc) if player.current.get("is_live") else (f"{dur_sec // 60:02d}:{dur_sec % 60:02d}" if dur_sec > 0 else "--:--")
-    embed.add_field(name=bot.i18n.get("PANEL_UPLOADER", loc), value=player.current.get("uploader", "Unknown"), inline=True)
+    thumb = curr.get("thumbnail") or ""
+    if thumb:
+        embed.set_thumbnail(url=thumb)
+    dur_sec = int(curr.get("duration") or 0)
+    duration = bot.i18n.get("PANEL_LIVE", loc) if curr.get("is_live") else (f"{dur_sec // 60:02d}:{dur_sec % 60:02d}" if dur_sec > 0 else "--:--")
+    embed.add_field(name=bot.i18n.get("PANEL_UPLOADER", loc), value=(curr.get("uploader") or "Unknown")[:1024], inline=True)
     embed.add_field(name=bot.i18n.get("PANEL_DURATION", loc), value=duration, inline=True)
     await interaction.response.send_message(embed=embed)
 
@@ -1333,27 +1511,28 @@ async def nowplaying(interaction: discord.Interaction):
 )
 async def lyrics(interaction: discord.Interaction, query: Optional[str] = None, artist: Optional[str] = None):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id) if interaction.guild_id is not None else None
+    player = bot.players.get(interaction.guild_id) if interaction.guild_id is not None else None
     if player is not None and interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
     search_duration = 0
     if query and query.strip():
-        search_title = query.strip()
-        search_artist = (artist or "").strip()
+        search_title = bot.security_gateway.sanitize_and_truncate(query)[:150]
+        search_artist = bot.security_gateway.sanitize_and_truncate(artist)[:100] if artist else ""
     else:
         if player is None or (not player.current and not player.current_meta):
             return await interaction.response.send_message(bot.i18n.get("LYRICS_NO_TRACK", loc), ephemeral=True)
         meta = player.current_meta or {}
         curr = player.current or {}
         search_title = meta.get("track_name") or curr.get("title") or meta.get("title") or ""
-        search_artist = (artist or "").strip() or meta.get("artist_name") or curr.get("uploader") or meta.get("uploader") or ""
+        raw_art = bot.security_gateway.sanitize_and_truncate(artist)[:100] if artist else ""
+        search_artist = raw_art or meta.get("artist_name") or curr.get("uploader") or meta.get("uploader") or ""
         if search_artist in ("Unknown", "YouTube", "StreetVoice", "Bilibili", "SoundCloud"):
             search_artist = ""
         search_duration = int(curr.get("duration") or meta.get("duration") or 0)
     await interaction.response.defer()
     res = await bot.resolver.get_lyrics_with_meta(search_title, search_artist, duration=search_duration)
     if not res or not res.get("lyrics"):
-        return await interaction.followup.send(bot.i18n.get("LYRICS_NOT_FOUND", loc, title=search_title), ephemeral=True)
+        return await interaction.followup.send(bot.i18n.get("LYRICS_NOT_FOUND", loc, title=search_title[:150]))
     text = res["lyrics"]
     matched_artist = res.get("matched_artist") or "Unknown"
     matched_track = res.get("matched_title") or search_title
@@ -1377,12 +1556,19 @@ async def volume(interaction: discord.Interaction, level: int):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     if level < 1 or level > 200:
         return await interaction.response.send_message(bot.i18n.get("CMD_VOLUME_RANGE", loc), ephemeral=True)
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player:
+        bot.update_guild_setting(interaction.guild_id, volume=level / 100.0)
+        return await interaction.response.send_message(bot.i18n.get("CMD_VOLUME_SET", loc, level=level))
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
+    try:
+        await interaction.response.defer()
+    except (discord.NotFound, discord.HTTPException):
+        return
     await player.set_volume(level / 100.0)
-    await interaction.response.send_message(bot.i18n.get("CMD_VOLUME_SET", loc, level=level))
+    await interaction.followup.send(bot.i18n.get("CMD_VOLUME_SET", loc, level=level))
     await player.update_panel_inplace(force=True)
 
 @bot.tree.command(name="equalizer", description=T("Switch EQ preset (slight delay on switch)", "cmd_equalizer"))
@@ -1396,12 +1582,18 @@ async def volume(interaction: discord.Interaction, level: int):
 ])
 async def equalizer(interaction: discord.Interaction, preset: app_commands.Choice[str]):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player or not player.voice_client:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     if interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
+    try:
+        await interaction.response.defer(ephemeral=True)
+    except (discord.NotFound, discord.HTTPException):
+        return
     if preset.value != "flat":
         is_patron = await bot.entitlement_manager.can_use_equalizer(interaction.user.id)
         if not is_patron:
@@ -1412,18 +1604,19 @@ async def equalizer(interaction: discord.Interaction, preset: app_commands.Choic
             )
             view = discord.ui.View()
             view.add_item(discord.ui.Button(label=bot.i18n.get("PATREON_BTN_LABEL", loc), url=PATREON_URL, style=discord.ButtonStyle.link))
-            return await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+            return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
     await player.set_eq(preset.value)
     player.eq_enabled_by = interaction.user.id if preset.value != "flat" else None
     eq_label = EQ_LABELS.get(loc, EQ_LABELS["zh_TW"]).get(preset.value, str(preset.name))
-    await interaction.response.send_message(bot.i18n.get("CMD_EQ_SET", loc, label=eq_label))
-    await player.update_panel_inplace(force=True)
+    await interaction.followup.send(bot.i18n.get("CMD_EQ_SET", loc, label=eq_label), ephemeral=True)
 
 @bot.tree.command(name="shuffle", description=T("Shuffle the current playback queue", "cmd_shuffle"))
 @app_commands.guild_only()
 async def shuffle(interaction: discord.Interaction):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player:
+        return await interaction.response.send_message(bot.i18n.get("CMD_QUEUE_TOO_SHORT", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
@@ -1444,7 +1637,9 @@ async def shuffle(interaction: discord.Interaction):
 ])
 async def loop(interaction: discord.Interaction, mode: app_commands.Choice[str]):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player or not player.voice_client:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     if interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
     allowed, err_msg = check_voice_control_permission(interaction, player)
@@ -1461,7 +1656,9 @@ async def loop(interaction: discord.Interaction, mode: app_commands.Choice[str])
 @app_commands.describe(index=T("Queue track number (starting from 1)", "arg_index"))
 async def remove(interaction: discord.Interaction, index: int):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player:
+        return await interaction.response.send_message(bot.i18n.get("CMD_INVALID_INDEX", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
@@ -1476,7 +1673,9 @@ async def remove(interaction: discord.Interaction, index: int):
 @app_commands.guild_only()
 async def clear(interaction: discord.Interaction):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-    player = bot.get_player(interaction.guild_id)
+    player = bot.players.get(interaction.guild_id)
+    if not player:
+        return await interaction.response.send_message(bot.i18n.get("CMD_CLEARED", loc, count=0), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
@@ -1514,7 +1713,7 @@ async def top(interaction: discord.Interaction, scope: Optional[app_commands.Cho
     lines = []
     for idx, tr in enumerate(tracks):
         rank_badge = medals[idx] if idx < 3 else f"`#{idx + 1}`"
-        raw_title = str(tr.get("title") or "Unknown")
+        raw_title = str(tr.get("title") or "Unknown").replace("[", "\\[").replace("]", "\\]")
         short_title = raw_title[:48] + ("..." if len(raw_title) > 48 else "")
         web_url = str(tr.get("webpage_url") or "")
         label = f"[{short_title}]({web_url})" if web_url.startswith("http") else f"**{short_title}**"
@@ -1551,7 +1750,7 @@ def save_playback_state(bot_instance: commands.Bot):
     for guild_id, player in list(bot_instance.players.items()):
         if player.voice_client and getattr(player.voice_client, "channel", None) and (player.current or player.queue):
             elapsed = 0
-            if player.vc_is_playing() and player.track_start_time > 0:
+            if (player.vc_is_playing() or player.vc_is_paused()) and player.track_start_time > 0:
                 elapsed = player.get_elapsed_seconds()
             state[str(guild_id)] = {
                 "voice_channel_id": player.voice_client.channel.id,
@@ -1562,13 +1761,16 @@ def save_playback_state(bot_instance: commands.Bot):
                 "volume": player.volume,
                 "loop_mode": player.loop_mode,
                 "autoplay": player.autoplay,
-                "current_eq": player.current_eq
+                "current_eq": player.current_eq,
+                "eq_enabled_by": getattr(player, "eq_enabled_by", None),
             }
     if state:
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
+            tmp_file = f"{STATE_FILE}.tmp"
+            with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(state, f)
+            os.replace(tmp_file, STATE_FILE)
         except Exception:
             pass
 
@@ -1599,19 +1801,6 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
             player = bot_instance.get_player(guild_id)
             if data.get("text_channel_id"):
                 player.current_text_channel = guild.get_channel(data["text_channel_id"])
-            player.volume = data.get("volume", 1.0)
-            player.loop_mode = data.get("loop_mode", "off")
-            player.autoplay = data.get("autoplay", True)
-            saved_eq = data.get("current_eq", "flat")
-            player.current_eq = saved_eq if saved_eq in EQ_LABELS["zh_TW"] else "flat"
-            player.queue = data.get("queue", [])
-
-            current_item = data.get("current")
-            if current_item:
-                seek_pos = data.get("elapsed", 0)
-                if seek_pos > 0:
-                    current_item["start_offset"] = seek_pos
-                player.queue.insert(0, current_item)
 
             try:
                 if not player.voice_client or not player.vc_is_connected():
@@ -1622,15 +1811,48 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
                         )
                     else:
                         player.voice_client = await asyncio.wait_for(v_channel.connect(self_deaf=True), timeout=10.0)
-                player.ensure_audio_task()
             except Exception:
-                pass
+                player.destroy()
+                if bot_instance.players.get(guild_id) is player:
+                    bot_instance.players.pop(guild_id, None)
+                return
+
+            player.volume = data.get("volume", 1.0)
+            player.loop_mode = data.get("loop_mode", "off")
+            player.autoplay = data.get("autoplay", True)
+            saved_eq = data.get("current_eq", "flat")
+            saved_eq_by = data.get("eq_enabled_by")
+            if saved_eq != "flat" and saved_eq in EQ_LABELS["zh_TW"]:
+                is_eq_patron = False
+                if saved_eq_by and hasattr(bot_instance, "entitlement_manager"):
+                    is_eq_patron = await bot_instance.entitlement_manager.can_use_equalizer(int(saved_eq_by))
+                if is_eq_patron:
+                    player.current_eq = saved_eq
+                    player.eq_enabled_by = int(saved_eq_by)
+                else:
+                    player.current_eq = "flat"
+                    player.eq_enabled_by = None
+            else:
+                player.current_eq = "flat"
+                player.eq_enabled_by = None
+
+            restored_queue = list(data.get("queue", []))
+            current_item = data.get("current")
+            if current_item:
+                seek_pos = data.get("elapsed", 0)
+                if seek_pos > 0:
+                    current_item["start_offset"] = seek_pos
+                restored_queue.insert(0, current_item)
+
+            async with player.lock:
+                player.queue = restored_queue
+            player.ensure_audio_task()
 
     tasks = [_restore_single_guild(gid, d, idx * delay_interval) for idx, (gid, d) in enumerate(state.items())]
     await asyncio.gather(*tasks, return_exceptions=True)
 
 async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
-    global GuildPlayer, QueuePaginator, UniversalResolver, EQ_LABELS
+    global GuildPlayer, QueuePaginator, UniversalResolver, EQ_LABELS, WavelinkManager
     try:
         import importlib
         import core.wavelink_node
@@ -1640,10 +1862,13 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
         importlib.reload(core.wavelink_node)
         importlib.reload(core.resolver)
         importlib.reload(core.player)
+        WavelinkManager = core.wavelink_node.WavelinkManager
         UniversalResolver = core.resolver.UniversalResolver
         GuildPlayer = core.player.GuildPlayer
         QueuePaginator = core.player.QueuePaginator
         EQ_LABELS = core.player.EQ_LABELS
+        if getattr(bot_instance, "wavelink_manager", None) is not None:
+            bot_instance.wavelink_manager.__class__ = WavelinkManager
         old_resolver = getattr(bot_instance, "resolver", None)
         bot_instance.resolver = UniversalResolver()
         if hasattr(bot_instance, "_setup_resolver_alert"):
@@ -1667,6 +1892,17 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
                 p.lock = asyncio.Lock()
             if not hasattr(p, "connect_lock") or p.connect_lock is None:
                 p.connect_lock = asyncio.Lock()
+            if not hasattr(p, "_panel_lock") or p._panel_lock is None:
+                p._panel_lock = asyncio.Lock()
+            if not hasattr(p, "_seek_lock") or p._seek_lock is None:
+                p._seek_lock = asyncio.Lock()
+            if not hasattr(p, "_active_playable_encoded"):
+                p._active_playable_encoded = None
+            if not hasattr(p, "_pending_seek_pos"):
+                p._pending_seek_pos = None
+                p._pending_seek_at = 0.0
+            if not hasattr(p, "_disconnected_since"):
+                p._disconnected_since = 0.0
             if not hasattr(p, "_pre_resolved_cache") or p._pre_resolved_cache is None:
                 p._pre_resolved_cache = {}
             if not hasattr(p, "skip_votes") or p.skip_votes is None:
@@ -1716,11 +1952,15 @@ async def execute_server_broadcast(bot_instance: commands.Bot, message: str, tit
         nonlocal success, failed
         async with sem:
             target_channel = None
-            if guild.system_channel and guild.system_channel.permissions_for(guild.me).send_messages:
+            def _can_send_embed(ch) -> bool:
+                perms = ch.permissions_for(guild.me)
+                return bool(perms.view_channel and perms.send_messages and perms.embed_links)
+
+            if guild.system_channel and _can_send_embed(guild.system_channel):
                 target_channel = guild.system_channel
             else:
                 candidates = ["公告", "general", "一般", "chat", "大廳", "聊天", "welcome", "雑談", "メイン"]
-                sendable = [c for c in guild.text_channels if c.permissions_for(guild.me).send_messages]
+                sendable = [c for c in guild.text_channels if _can_send_embed(c)]
                 for pattern in candidates:
                     for c in sendable:
                         if pattern in c.name.lower():
@@ -1806,12 +2046,13 @@ if __name__ == "__main__":
             import signal
 
             def _handle_shutdown(s, f):
-                save_playback_state(bot)
-                bot.loop.call_soon_threadsafe(lambda: asyncio.create_task(bot.close()))
+                loop = getattr(bot, "loop", None)
+                if loop and not loop.is_closed():
+                    loop.call_soon_threadsafe(lambda: asyncio.create_task(bot.close()))
 
             signal.signal(signal.SIGTERM, _handle_shutdown)
             signal.signal(signal.SIGINT, _handle_shutdown)
-            signal.signal(signal.SIGHUP, lambda s, f: bot.loop.call_soon_threadsafe(lambda: asyncio.create_task(perform_hot_reload(bot))))
+            signal.signal(signal.SIGHUP, lambda s, f: (bot.loop.call_soon_threadsafe(lambda: asyncio.create_task(perform_hot_reload(bot))) if getattr(bot, "loop", None) and not bot.loop.is_closed() else None))
         except Exception:
             pass
     bot.run(token)

@@ -28,7 +28,7 @@ BaoGe Music Bot is a self-hosted Discord music bot engineered for stability, mul
 * Multi-Platform Support: YouTube, YouTube Music, Bilibili, StreetVoice (HLS direct extraction), KKBOX (Widget & API parsing), Spotify (ISRC + scraper), Apple Music, SoundCloud.
 * Audio Purity Filter: Two-tier track matching (`track_name`/`artist_name`/`isrc` + CJK Simplified/Traditional normalization) that excludes live covers and off-duration edits.
 * Smart Autoplay: Automatically transitions into official radio recommendations when the queue ends.
-* Dynamic DSP Equalizer & Lyrics: Real-time 15-band EQ presets (Flat, Bass Boost, Bass Extreme, Vocal Boost, Treble Boost), instant seeking, and `/lyrics` lookup (plus panel Lyrics button).
+* Dynamic DSP Equalizer & Lyrics: Real-time 15-band EQ presets (Flat, Bass Boost, Vocal Boost, Treble Boost), instant seeking, and `/lyrics` lookup (plus panel Lyrics button).
 * Internationalization (i18n): Automatic guild language detection and persisted manual switching via `/language` or `/lg` (en_US, zh_TW, zh_CN, ja_JP).
 * Interactive Control Panel: In-message real-time progress bar, volume controls, lyrics button, and playback management controls.
 
@@ -39,23 +39,30 @@ BaoGe Music Bot is a self-hosted Discord music bot engineered for stability, mul
    git clone https://github.com/baooooge/baoge-music.git
    cd baoge-music
 
-2. Configure environment:
+2. Configure environment & Lavalink:
    cp .env.example .env
-   (Edit .env and enter your DISCORD_TOKEN; set LAVALINK_URI=http://lavalink:2333 for Docker)
+   cp lavalink/application.example.yml lavalink/application.yml
+   (Edit .env and enter your DISCORD_TOKEN)
 
 3. Run the container:
    docker compose up -d --build
 
 ### Command Reference
 * `/play <search>`: Stream audio from title or supported URL.
-* `/lyrics [query]`: Fetch synchronized/plain lyrics for the current track or a query.
+* `/lyrics [query] [artist]`: Fetch synchronized/plain lyrics for the current track or a query.
 * `/language` (`/lg`): Change server interface language.
 * `/nowplaying`: Display current audio track information.
 * `/queue`: View paginated playback queue.
+* `/top [scope]`: View monthly or all-time top music charts.
 * `/seek <timestamp>`: Seek playback position (e.g. `1:30` or `90`).
-* `/equalizer`: Select real-time DSP equalizer presets.
+* `/equalizer`: Select real-time DSP equalizer presets (slight delay on switch).
+* `/previous`: Return to the previous track in history.
+* `/pause`: Pause current playback.
+* `/resume`: Resume paused playback.
 * `/skip`: Skip current track (supports vote skip and administrator override).
 * `/skipto <index>`: Jump directly to a specific track in the queue.
+* `/remove <index>`: Remove a specific track from the queue.
+* `/clear`: Clear all queued tracks.
 * `/loop`: Toggle between off, single-track loop, and queue loop.
 * `/shuffle`: Randomize current queue order.
 * `/autoleave`: Toggle automatic disconnect when voice channel is empty (24/7 mode toggle).
@@ -84,7 +91,7 @@ BaoGe Music Bot 是一款專為錄音室級高保真音質設計的 Discord 音�
 * 全平台音訊支援：原生支援 YouTube、YouTube Music、Bilibili、StreetVoice（街聲 HLS 直鏈）、KKBOX、Spotify（ISRC + 結構化匹配）、Apple Music 與 SoundCloud。
 * 智慧曲目純化與繁簡同義匹配：結合 `track_name` / `artist_name` / `isrc` 結構化評分與繁簡中文正規化，排除非官方翻唱與版本誤差。
 * 智慧電台續播：播放清單播畢後，自動銜接官方廣播推薦曲目，音樂不中斷。
-* 動態 DSP 等化器與即時歌詞：即時套用 15 段等化器（原音、重低音、極限低音、人聲清晰、通透高音）、毫秒級進度跳轉，以及 `/lyrics` 指令與面板「歌詞」按鈕。
+* 動態 DSP 等化器與即時歌詞：即時套用 15 段等化器（原音、重低音、人聲清晰、通透高音）、毫秒級進度跳轉，以及 `/lyrics` 指令與面板「歌詞」按鈕。
 * 多國語言架構：自動偵測伺服器語系，並支援 `/language` 或 `/lg` 持久化切換（繁中、簡中、英文、日文）。
 * 視覺化控制面板：點歌自動更新動態進度條、歌詞與全功能按鈕操控介面。
 
@@ -95,23 +102,30 @@ BaoGe Music Bot 是一款專為錄音室級高保真音質設計的 Discord 音�
    git clone https://github.com/baooooge/baoge-music.git
    cd baoge-music
 
-2. 設定環境變數：
+2. 設定環境變數與 Lavalink：
    cp .env.example .env
-   (編輯 .env 並填入 DISCORD_TOKEN；Docker 環境請將 LAVALINK_URI 設為 http://lavalink:2333)
+   cp lavalink/application.example.yml lavalink/application.yml
+   (編輯 .env 並填入 DISCORD_TOKEN)
 
 3. 啟動服務：
    docker compose up -d --build
 
 ### 指令清單
 * `/play <歌名/網址>`：播放指定歌曲或平台播放清單。
-* `/lyrics [歌名]`：查詢目前播放歌曲或指定曲目的歌詞。
+* `/lyrics [歌名] [歌手]`：查詢目前播放歌曲或指定曲目的歌詞。
 * `/language` (`/lg`)：設定伺服器介面語言。
 * `/nowplaying`：查看當前播放曲目詳細資訊。
 * `/queue`：查看分頁待播清單。
+* `/top [範圍]`：查看本服本月、本服歷史或全站本月熱門點播榜。
 * `/seek <時間>`：跳轉播放進度（例：`1:30` 或 `90`）。
-* `/equalizer`：切換即時 DSP 等化器效果。
+* `/equalizer`：切換即時 DSP 等化器效果（切換時會有少許延遲）。
+* `/previous`：回到上一首播放紀錄中的歌曲。
+* `/pause`：暫停目前播放。
+* `/resume`：繼續播放已暫停的曲目。
 * `/skip`：跳過當前歌曲（支援投票與管理員覆寫）。
 * `/skipto <序號>`：跳轉至清單中指定編號的歌曲。
+* `/remove <序號>`：移除待播清單中指定編號的歌曲。
+* `/clear`：清空待播隊列中的所有歌曲。
 * `/loop`：切換關閉、單曲循環或清單循環。
 * `/shuffle`：隨機打亂目前待播隊列。
 * `/autoleave`：切換無人自動離線功能（24/7 常駐掛台開關）。
@@ -136,20 +150,24 @@ BaoGe Music Bot 是一款專為錄音室級高保真音質設計的 Discord 音�
 BaoGe Music Bot 是一款专为录音室级高保真音质设计的 Discord 音乐机器人，具备全平台解析、原音纯化算法与动态控制面板。
 
 ### 核心功能
-* 全平台音频支持：原生解析 YouTube、Bilibili、StreetVoice（街声 HLS 直链）、KKBOX（Widget 穿透）、Spotify 与 Apple Music。
+* 混合高音质引擎 (v3.1.0)：以原生 Lavalink 4.2+（支持 Discord DAVE E2EE 语音、纯 Opus 直通串流、15 段即时硬件 DSP EQ）为核心，搭配内部 HTTP `AudioBridge` 支持街声与 B 站等自定义请求头串流，并保留独立 FFmpeg 自动备用。
+* 全平台音频支持：原生解析 YouTube、YouTube Music、Bilibili、StreetVoice（街声 HLS 直链）、KKBOX（Widget 穿透）、Spotify、Apple Music 与 SoundCloud。
 * 原音纯化过滤器：自动过滤现场演唱（Live）、非官方翻唱（Cover）与杂音，确保输出高音质母带。
 * 智能电台续播：播放列表播毕后，自动衔接官方广播推荐曲目，音乐不中断。
-* 动态 DSP 均衡器：实时套用均衡器（原音、重低音、极限低音、人声清晰、通透高音）与无缝 ±15 秒快进快退。
+* 动态 DSP 均衡器与歌词：实时套用 15 段均衡器（原音、重低音、人声清晰、通透高音）、无缝 ±15 秒快进快退，以及 `/lyrics` 歌词查询。
 * 多语言架构：自动检测服务器默认语系，并支持使用 `/language` 或 `/lg` 实时切换（繁中、简中、英文、日文）。
 * 可视化控制面板：点歌自动唤出动态进度条与全功能按钮操作界面。
 
-### 快速部署 (Docker)
+### 快速部署 (原生 Windows 或 Docker)
+* **原生 Windows**：将 `Lavalink.jar`（v4.2+）放入 `lavalink/`，复制 `.env.example` 为 `.env` 与 `lavalink/application.example.yml` 为 `lavalink/application.yml`，双击 `start_native.bat`。
+* **Docker**：
 1. 下载项目源码：
    git clone https://github.com/baooooge/baoge-music.git
    cd baoge-music
 
-2. 配置环境变量：
+2. 配置环境变量与 Lavalink：
    cp .env.example .env
+   cp lavalink/application.example.yml lavalink/application.yml
    (编辑 .env 并填入你的 DISCORD_TOKEN)
 
 3. 启动服务：
@@ -157,13 +175,20 @@ BaoGe Music Bot 是一款专为录音室级高保真音质设计的 Discord 音�
 
 ### 指令列表
 * `/play <歌名/网址>`：播放指定歌曲或平台播放列表。
+* `/lyrics [歌名] [歌手]`：查询当前播放歌曲或指定曲目的歌词。
 * `/language` (`/lg`)：设置服务器界面语言。
 * `/nowplaying`：查看当前播放曲目详细信息。
 * `/queue`：查看分页待播列表。
+* `/top [范围]`：查看本服本月、本服历史或全站本月热门点播榜。
 * `/seek <时间>`：跳转播放进度（例如：`1:30` 或 `90`）。
-* `/equalizer`：切换实时 DSP 均衡器效果。
+* `/equalizer`：切换实时 DSP 均衡器效果（切换时会有少许延迟）。
+* `/previous`：回到上一首播放记录中的歌曲。
+* `/pause`：暂停当前播放。
+* `/resume`：继续播放已暂停的曲目。
 * `/skip`：跳过当前歌曲（支持投票与管理员覆盖）。
 * `/skipto <序号>`：跳转至列表中指定编号的歌曲。
+* `/remove <序号>`：移除待播列表中指定编号的歌曲。
+* `/clear`：清空待播队列中的所有歌曲。
 * `/loop`：切换关闭、单曲循环或列表循环。
 * `/shuffle`：随机打乱当前待播队列。
 * `/autoleave`：切换无人自动离线功能（24/7 常驻挂台开关）。
@@ -188,20 +213,24 @@ BaoGe Music Bot 是一款专为录音室级高保真音质设计的 Discord 音�
 BaoGe Music Bot は、スタジオ品質の高音質再生、マルチプラットフォーム解析、および直感的な操作パネルを備えた Discord 音楽ボットです。
 
 ### 主な功能
-* マルチプラットフォーム対応: YouTube、Bilibili、StreetVoice（HLS 直リンク抽出）、KKBOX（Widget 解析）、Spotify、Apple Music。
+* ハイブリッド高音質エンジン (v3.1.0): Lavalink 4.2+（DAVE E2EE 音声、Opus ストリーミング、15 バンド DSP EQ）と内部 HTTP `AudioBridge`（StreetVoice / Bilibili 用）および自動 FFmpeg フォールバックで構成。
+* マルチプラットフォーム対応: YouTube、YouTube Music、Bilibili、StreetVoice（HLS 直リンク抽出）、KKBOX（Widget 解析）、Spotify、Apple Music、SoundCloud。
 * ピュアオーディオフィルター: ライブ録音（Live）や非公式カバー（Cover）を自動除外し、スタジオマスター音源を再生。
 * 自動連続再生: キュー終了時に公式ラジオミックスから推薦曲を自動再生。
-* リアルタイム DSP イコライザー: EQ プリセット（原音、低音強化、超重低音、ボーカル強調、高音明瞭）と ±15 秒のシームレススキップ。
+* リアルタイム DSP イコライザー & 歌詞: 15 バンド EQ プリセット（原音、低音強化、ボーカル強調、高音明瞭）、±15 秒シームレススキップ、および `/lyrics` 歌詞検索。
 * 多言語サポート: サーバーの言語設定を自動認識。`/language` または `/lg` で手動切り替え可能（日本語、英語、繁体字、簡体字）。
 * インタラクティブ操作パネル: 再生時に視覚的な進行バーと操作ボタンを自動生成。
 
-### クイックスタート (Docker)
+### クイックスタート (Windows ネイティブ / Docker)
+* **Windows ネイティブ**: `Lavalink.jar`（v4.2+）を `lavalink/` に配置し、`.env.example` を `.env`、`lavalink/application.example.yml` を `lavalink/application.yml` にコピーして `start_native.bat` を実行。
+* **Docker**:
 1. リポジトリのクローン:
    git clone https://github.com/baooooge/baoge-music.git
    cd baoge-music
 
-2. 環境変数の設定:
+2. 環境変数と Lavalink の設定:
    cp .env.example .env
+   cp lavalink/application.example.yml lavalink/application.yml
    (.env を編集して DISCORD_TOKEN を入力)
 
 3. コンテナの起動:
@@ -209,13 +238,20 @@ BaoGe Music Bot は、スタジオ品質の高音質再生、マルチプラッ�
 
 ### コマンド一覧
 * `/play <曲名/URL>`: 曲やプレイリストの再生。
+* `/lyrics [曲名] [アーティスト]`: 再生中または指定した曲の歌詞を表示。
 * `/language` (`/lg`): サーバー言語の設定。
 * `/nowplaying`: 現在再生中の曲情報の表示。
 * `/queue`: 待機キューの確認。
+* `/top [範囲]`: サーバー内・全体のおすすめ再生ランキングを表示。
 * `/seek <時間>`: 再生位置の指定（例: `1:30` または `90`）。
-* `/equalizer`: イコライザープリセットの切り替え。
+* `/equalizer`: イコライザープリセットの切り替え（切り替え時にわずかな遅延が発生します）。
+* `/previous`: 履歴から前の曲に戻る。
+* `/pause`: 再生を一時停止。
+* `/resume`: 一時停止中の再生を再開。
 * `/skip`: 現在の曲をスキップ（投票および管理者特権に対応）。
 * `/skipto <番号>`: キュー内の指定曲へジャンプ。
+* `/remove <番号>`: キュー内の指定した曲を削除。
+* `/clear`: 待機キューをすべて空にする。
 * `/loop`: ループなし、1曲ループ、全体ループの切り替え。
 * `/shuffle`: キュー内の曲順をシャッフル。
 * `/autoleave`: ボイスチャンネル無人時の自動退出切り替え（24/7 常駐対応）。

@@ -17,11 +17,12 @@ services:
       - TZ=Asia/Taipei
       - PYTHONUNBUFFERED=1
       - LAVALINK_ENABLED=${LAVALINK_ENABLED:-true}
-      - LAVALINK_URI=${LAVALINK_URI:-http://lavalink:2333}
+      - LAVALINK_URI=http://lavalink:2333
       - LAVALINK_PASSWORD=${LAVALINK_PASSWORD:-youshallnotpass}
       - AUDIO_BRIDGE_PUBLIC_URL=${AUDIO_BRIDGE_PUBLIC_URL:-http://baoge-music:8765}
     depends_on:
-      - lavalink
+      lavalink:
+        condition: service_healthy
 
   lavalink:
     image: ghcr.io/lavalink-devs/lavalink:4.2
@@ -30,9 +31,15 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      - _JAVA_OPTIONS=-Xms256m -Xmx1024m
+      - _JAVA_OPTIONS=-Xms256m -Xmx1024m -XX:+UseZGC -XX:SoftMaxHeapSize=512m
     volumes:
       - ./lavalink/application.yml:/opt/Lavalink/application.yml:ro
       - ./data/lavalink/logs:/opt/Lavalink/logs
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/2333'"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 15s
     ports:
-      - "2333:2333"
+      - "127.0.0.1:2333:2333"

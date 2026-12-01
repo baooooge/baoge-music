@@ -27,3 +27,7 @@ tests/
 data/state_snapshot.json
 *.exe
 ffmpeg.exe
+lavalink/
+backups/
+*.dll
+index.html

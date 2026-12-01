@@ -18,6 +18,10 @@ class VoiceReaper:
         if task and not task.done():
             task.cancel()
 
+    def cancel_all(self):
+        for gid in list(self._timers.keys()):
+            self.cancel_timer(gid)
+
     def schedule_reap(
         self,
         guild: discord.Guild,
@@ -35,11 +39,15 @@ class VoiceReaper:
                 await asyncio.sleep(REAP_TIMEOUT_SECONDS)
                 if self._is_247_predicate and self._is_247_predicate(guild_id):
                     return
+                vc = getattr(guild, "voice_client", None)
+                if not vc or not getattr(vc, "channel", None) or not self.is_channel_empty(vc.channel):
+                    return
                 await disconnect_callback(guild)
             except asyncio.CancelledError:
                 pass
             finally:
-                self._timers.pop(guild_id, None)
+                if self._timers.get(guild_id) is asyncio.current_task():
+                    self._timers.pop(guild_id, None)
 
         self._timers[guild_id] = asyncio.create_task(_countdown())
 

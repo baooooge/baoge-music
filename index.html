@@ -1747,7 +1747,7 @@
                 <button class="icon-btn" onclick="toggleTheme()" aria-label="Toggle Theme"><i id="themeIcon"
                         class="fas fa-sun"></i></button>
                 <a class="btn btn-orange btn-sm hide-sm"
-                    href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=8&integration_type=0&scope=bot"
+                    href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=36785152&integration_type=0&scope=bot%20applications.commands"
                     target="_blank" rel="noopener noreferrer">邀請機器人</a>
                 <button class="icon-btn menu-btn" id="menuBtn" aria-label="Toggle Menu"><i id="menuIcon"
                         class="fas fa-bars"></i></button>
@@ -1766,7 +1766,7 @@
                     <p class="lead reveal d2">原生解析台灣主流串流，結合原音純化演算法與 SponsorBlock 智慧前奏跳轉，優先呈現母帶級錄音室版本。</p>
                     <div class="hero-cta reveal d3">
                         <a class="btn btn-orange"
-                            href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=8&integration_type=0&scope=bot"
+                            href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=36785152&integration_type=0&scope=bot%20applications.commands"
                             target="_blank" rel="noopener noreferrer"><i class="fas fa-plus"></i>立即邀請</a>
                         <a class="btn" href="https://github.com/baooooge/baoge-music" target="_blank"
                             rel="noopener noreferrer"><i class="fab fa-github"></i>GitHub 專案</a>
@@ -1828,8 +1828,8 @@
                     <div class="card k4 reveal d1">
                         <span class="tag mono">DSP EQUALIZER</span>
                         <i class="fas fa-sliders ic"></i>
-                        <h3>5 段動態硬體級 DSP 等化器</h3>
-                        <p>原音直通、重低音增強（Bass Boost）、極限低音、清晰人聲與通透高音，毫秒級無縫切換專屬聲學音場。</p>
+                        <h3>15 段動態硬體級 DSP 等化器</h3>
+                        <p>原音直通、重低音增強（Bass Boost）、清晰人聲與通透高音，快速切換專屬聲學音場。</p>
                         <div class="eqbars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
                     </div>
                     <div class="card k5 reveal d2">
@@ -1892,7 +1892,9 @@
                     <pre><code id="cmdCode"><b>$ </b>git clone https://github.com/baooooge/baoge-music.git
 <b>$ </b>cd baoge-music
 <b>$ </b>cp .env.example .env
-<b>$ </b>docker compose up -d</code></pre>
+<b>$ </b>cp lavalink/application.example.yml lavalink/application.yml
+<b>$ </b>nano .env # 填入 DISCORD_TOKEN
+<b>$ </b>docker compose up -d --build</code></pre>
                 </div>
             </div>
         </section>
@@ -1912,7 +1914,7 @@
                             <p><span class="live"></span>運作中 · 台灣 (TW)</p>
                         </div>
                         <div class="t-stub"><a class="btn btn-orange btn-sm"
-                                href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=8&integration_type=0&scope=bot"
+                                href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=36785152&integration_type=0&scope=bot%20applications.commands"
                                 target="_blank" rel="noopener noreferrer">邀請</a></div>
                     </div>
                 </div>
@@ -1960,7 +1962,7 @@
                 <p class="reveal d1">把 BaoGe Music Bot 加入你的伺服器，一分鐘內開始播放。</p>
                 <div class="hero-cta reveal d2">
                     <a class="btn"
-                        href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=8&integration_type=0&scope=bot"
+                        href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=36785152&integration_type=0&scope=bot%20applications.commands"
                         target="_blank" rel="noopener noreferrer"><i class="fas fa-plus"></i>邀請機器人</a>
                     <a class="btn" href="https://donate.bybaoge.com" target="_blank" rel="noopener noreferrer"><i
                             class="fas fa-heart"></i>贊助與支持</a>
@@ -2037,8 +2039,9 @@
                 <h4>1. 資料收集範圍</h4>
                 <p>本服務秉持最小化資料原則，僅在記憶體中處理維持功能所必需之技術資訊：</p>
                 <ul>
-                    <li><strong>點播與佇列資訊</strong>：為在頻道中顯示播放進度與待播清單，系統會暫存點播者之 Discord 使用者 ID、暱稱、歌曲網址與曲目標題。</li>
-                    <li><strong>伺服器設定資訊</strong>：儲存該伺服器所設定之語言偏好（例如 zh_TW、en_US）與音量等化器偏好。</li>
+                    <li><strong>點播與佇列資訊</strong>：為在頻道中顯示播放進度與待播清單，系統會於記憶體暫存點播者之 Discord 使用者 ID、暱稱、歌曲網址與曲目標題。</li>
+                    <li><strong>伺服器設定與點播排行</strong>：本地持久層僅儲存該伺服器所設定之語言、預設音量、自動續播偏好，以及用於 `/top` 排行榜的曲目播放次數紀錄（包含曲目標題、連結與點播者 ID）。</li>
+                    <li><strong>串流轉碼緩衝</strong>：部分需要自訂標頭之來源串流會經由內部 `AudioBridge` 進行暫時性轉碼快取（設定上限循環自動淘汰），不對外提供下載或散佈。</li>
                     <li><strong>資格與權益驗證</strong>：在調用播放或進階功能時，系統僅即時查詢該使用者是否在官方支援伺服器名單或 Patreon
                         贊助名單中，查詢結果僅於記憶體短期快取，絕不建立持久化個人個資庫。</li>
                 </ul>
@@ -2048,7 +2051,7 @@
                 </p>
 
                 <h4>3. 資料之儲存與第三方分享</h4>
-                <p>所有播放佇列與暫存資料均存於臨時記憶體中，機器人重啟或斷線離開頻道時即刻清空，不會持久化寫入外部雲端資料庫。開發者承諾絕不將任何收集到的技術資料出售、出租或移轉給任何第三方機構或廣告商，除非依法配合司法或監管機關之強制性要求。
+                <p>待播佇列與權限快取僅存在於記憶體中，斷線或重啟復原逾期後即清空；僅排行榜統計與伺服器偏好保存於本地端，絕不出售、出租或移轉給任何第三方機構或廣告商，除非依法配合司法或監管機關之強制性要求。
                 </p>
 
                 <h4>4. 資料刪除與聯絡途徑</h4>

@@ -1,4 +1,5 @@
 import os
+import asyncio
 import logging
 from typing import Optional, Dict, List, Any
 from discord.ext import commands
@@ -50,15 +51,53 @@ class WavelinkManager:
         self.node_uri = os.getenv("LAVALINK_URI", "http://lavalink:2333")
         self.node_password = os.getenv("LAVALINK_PASSWORD", "youshallnotpass")
 
+    async def _close_all_pool_nodes(self, extra_nodes=None):
+        seen = set()
+        nodes = list(getattr(wavelink.Pool, "nodes", {}).values())
+        for ex in (extra_nodes or ()):
+            if ex is not None:
+                nodes.append(ex)
+        for n in nodes:
+            if id(n) in seen:
+                continue
+            seen.add(id(n))
+            try:
+                await n.close(eject=True)
+            except Exception:
+                pass
+            ws = getattr(n, "_websocket", None)
+            for sess in (getattr(n, "_session", None), getattr(ws, "_session", None)):
+                if sess is not None and not getattr(sess, "closed", True):
+                    try:
+                        await sess.close()
+                    except Exception:
+                        pass
+        try:
+            await wavelink.Pool.close()
+        except Exception:
+            pass
+
     async def _try_connect_uri(self, uri: str) -> wavelink.Node:
         node = wavelink.Node(
             uri=uri,
             password=self.node_password,
+            retries=0,
             resume_timeout=60,
             inactive_player_timeout=None,
         )
-        await wavelink.Pool.connect(nodes=[node], client=self.bot, cache_capacity=100)
-        return node
+        try:
+            await asyncio.wait_for(
+                wavelink.Pool.connect(nodes=[node], client=self.bot, cache_capacity=100),
+                timeout=6.0,
+            )
+            for _ in range(20):
+                if getattr(node, "status", None) is wavelink.NodeStatus.CONNECTED:
+                    return node
+                await asyncio.sleep(0.1)
+            raise ConnectionError(f"Lavalink node {uri} did not reach CONNECTED status (status={getattr(node, 'status', None)})")
+        except Exception:
+            await self._close_all_pool_nodes(extra_nodes=[node])
+            raise
 
     async def connect_node(self) -> Optional[wavelink.Node]:
         self._refresh_config()
@@ -78,18 +117,12 @@ class WavelinkManager:
                 return node
             except Exception as e:
                 logger.warning("Failed to connect to Lavalink node (%s): %s", uri, e)
-                try:
-                    await wavelink.Pool.close()
-                except Exception:
-                    pass
+                await self._close_all_pool_nodes()
                 self.node = None
         return None
 
     async def close(self):
-        try:
-            await wavelink.Pool.close()
-        except Exception:
-            pass
+        await self._close_all_pool_nodes()
         self.node = None
 
     def is_connected(self) -> bool:

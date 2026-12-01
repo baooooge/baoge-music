@@ -9,6 +9,8 @@ from typing import Optional, Dict, Any
 from aiohttp import web
 
 logger = logging.getLogger("baoge.audio_bridge")
+MAX_BRIDGE_CACHE_BYTES = 60 * 1024 * 1024
+STALE_PART_AGE_SECONDS = 1800.0
 
 
 class AudioBridge:
@@ -19,19 +21,28 @@ class AudioBridge:
         host: Optional[str] = None,
         port: Optional[int] = None,
         public_base_url: Optional[str] = None,
-        token_ttl: float = 900.0,
+        token_ttl: float = 3600.0,
     ):
-        self.host = host or os.getenv("AUDIO_BRIDGE_HOST", "0.0.0.0")
+        default_host = "0.0.0.0" if os.path.exists("/.dockerenv") else "127.0.0.1"
+        self.host = host or (os.getenv("AUDIO_BRIDGE_HOST", "").strip() or default_host)
         self.port = int(port or os.getenv("AUDIO_BRIDGE_PORT", "8765"))
         self.token_ttl = token_ttl
         self.public_base_url = (public_base_url or self._detect_public_base_url(self.port)).rstrip("/")
         self._tokens: Dict[str, Dict[str, Any]] = {}
+        self._active_procs: set = set()
+        self._bg_tasks: set = set()
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
         self._cache_dir = os.path.join(
             "/app/uploads" if os.path.exists("/app/uploads") else "uploads",
             "cache",
         )
+
+    def _spawn_bg_task(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     @staticmethod
     def _detect_public_base_url(port: int) -> str:
@@ -74,6 +85,8 @@ class AudioBridge:
         stream_url: str,
         http_headers: Optional[Dict[str, str]] = None,
         track_id: Optional[str] = None,
+        is_live: bool = False,
+        source_prefix: str = "",
     ) -> str:
         self._prune_tokens()
         token = secrets.token_urlsafe(24)
@@ -81,6 +94,8 @@ class AudioBridge:
             "stream_url": stream_url,
             "http_headers": dict(http_headers or {}),
             "track_id": str(track_id) if track_id else None,
+            "is_live": bool(is_live),
+            "source_prefix": re.sub(r"[^0-9A-Za-z_-]", "", str(source_prefix or ""))[:16],
             "created_at": time.monotonic(),
         }
         return f"{self.public_base_url}/stream/{token}.ogg"
@@ -89,13 +104,23 @@ class AudioBridge:
         if not os.path.isdir(self._cache_dir):
             return
         try:
+            now = time.time()
             entries = []
             total_size = 0
             for f in os.listdir(self._cache_dir):
-                if not (f.startswith("bridge_") and f.endswith(".ogg")):
+                if not f.startswith("bridge_"):
                     continue
                 fp = os.path.join(self._cache_dir, f)
-                if os.path.isfile(fp):
+                if not os.path.isfile(fp):
+                    continue
+                if f.endswith(".ogg.part"):
+                    try:
+                        if (now - os.path.getmtime(fp)) > STALE_PART_AGE_SECONDS:
+                            os.remove(fp)
+                    except Exception:
+                        pass
+                    continue
+                if f.endswith(".ogg"):
                     st = os.stat(fp)
                     total_size += st.st_size
                     entries.append((st.st_mtime, st.st_size, fp))
@@ -113,14 +138,16 @@ class AudioBridge:
         except Exception:
             pass
 
-    def _get_cache_paths(self, track_id: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    def _get_cache_paths(self, track_id: Optional[str], source_prefix: str = "") -> tuple[Optional[str], Optional[str]]:
         if not track_id:
             return None, None
         safe_id = re.sub(r"[^0-9A-Za-z_-]", "_", str(track_id))[:80]
         if not safe_id:
             return None, None
-        cache_path = os.path.join(self._cache_dir, f"bridge_{safe_id}.ogg")
-        part_path = os.path.join(self._cache_dir, f"bridge_{safe_id}_{secrets.token_hex(4)}.ogg.part")
+        safe_prefix = re.sub(r"[^0-9A-Za-z_-]", "", str(source_prefix or ""))[:16]
+        stem = f"bridge_{safe_prefix}_{safe_id}" if safe_prefix else f"bridge_{safe_id}"
+        cache_path = os.path.join(self._cache_dir, f"{stem}.ogg")
+        part_path = os.path.join(self._cache_dir, f"{stem}_{secrets.token_hex(4)}.ogg.part")
         return cache_path, part_path
 
     def _build_ffmpeg_args(self, stream_url: str, http_headers: Dict[str, str]) -> list[str]:
@@ -168,22 +195,31 @@ class AudioBridge:
         if not entry or (time.monotonic() - entry["created_at"]) > self.token_ttl:
             self._tokens.pop(token, None)
             return web.Response(status=404, text="Stream token not found or expired")
+        entry["created_at"] = time.monotonic()
 
-        cache_path, part_path = self._get_cache_paths(entry.get("track_id"))
+        stream_url = entry["stream_url"]
+        is_uncacheable = bool(entry.get("is_live")) or ".m3u8" in stream_url.lower()
+        if is_uncacheable:
+            cache_path, part_path = None, None
+        else:
+            cache_path, part_path = self._get_cache_paths(entry.get("track_id"), entry.get("source_prefix", ""))
+
         if cache_path and os.path.isfile(cache_path) and os.path.getsize(cache_path) > 4096:
             return web.FileResponse(cache_path, headers={"Content-Type": "audio/ogg"})
 
         if request.method == "HEAD":
             return web.Response(
                 status=200,
-                headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store"},
+                headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store", "Accept-Ranges": "none"},
             )
 
-        args = self._build_ffmpeg_args(entry["stream_url"], entry["http_headers"])
+        args = self._build_ffmpeg_args(stream_url, entry["http_headers"])
         proc = None
         fh = None
         resp = None
         completed_cleanly = False
+        written_bytes = 0
+        cancelled = False
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -191,16 +227,17 @@ class AudioBridge:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
+            self._active_procs.add(proc)
 
             assert proc.stdout is not None
-            first_chunk = await proc.stdout.read(65536)
+            first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25.0)
             if not first_chunk:
                 await proc.wait()
                 return web.Response(status=502, text="Upstream transcode returned empty stream")
 
             resp = web.StreamResponse(
                 status=200,
-                headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store"},
+                headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store", "Accept-Ranges": "none"},
             )
             await resp.prepare(request)
 
@@ -214,23 +251,42 @@ class AudioBridge:
             chunk = first_chunk
             while chunk:
                 if fh is not None:
-                    try:
-                        fh.write(chunk)
-                    except Exception:
+                    if written_bytes + len(chunk) > MAX_BRIDGE_CACHE_BYTES:
                         try:
                             fh.close()
                         except Exception:
                             pass
                         fh = None
+                        try:
+                            if os.path.isfile(part_path):
+                                os.remove(part_path)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            fh.write(chunk)
+                            written_bytes += len(chunk)
+                        except Exception:
+                            try:
+                                fh.close()
+                            except Exception:
+                                pass
+                            fh = None
                 await resp.write(chunk)
-                chunk = await proc.stdout.read(65536)
+                chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25.0)
 
             rc = await proc.wait()
             completed_cleanly = (rc == 0)
             await resp.write_eof()
             return resp
-        except (asyncio.CancelledError, ConnectionError, BrokenPipeError):
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except (ConnectionError, BrokenPipeError):
             return resp if resp is not None else web.Response(status=499)
+        except asyncio.TimeoutError:
+            logger.warning("AudioBridge stream read timed out")
+            return resp if resp is not None else web.Response(status=504, text="Upstream stream timed out")
         except Exception as e:
             err_lower = str(e).lower()
             err_type = type(e).__name__.lower()
@@ -241,17 +297,22 @@ class AudioBridge:
             ):
                 return resp if resp is not None else web.Response(status=499)
             logger.warning("AudioBridge stream error: %s", e)
-            return web.Response(status=502, text="Upstream transcode error")
+            return resp if resp is not None else web.Response(status=502, text="Upstream transcode error")
         finally:
+            if proc is not None:
+                self._active_procs.discard(proc)
             if proc is not None and proc.returncode is None:
                 try:
-                    proc.terminate()
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
-                except Exception:
+                    if cancelled:
+                        proc.kill()
+                    else:
+                        proc.terminate()
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except BaseException:
                     try:
                         proc.kill()
                         await asyncio.wait_for(proc.wait(), timeout=1.0)
-                    except Exception:
+                    except BaseException:
                         pass
             if proc is not None:
                 try:
@@ -265,10 +326,10 @@ class AudioBridge:
                 except Exception:
                     pass
             if part_path and os.path.isfile(part_path):
-                if completed_cleanly and cache_path and os.path.getsize(part_path) > 4096:
+                if completed_cleanly and cache_path and written_bytes <= MAX_BRIDGE_CACHE_BYTES and os.path.getsize(part_path) > 4096:
                     try:
                         os.replace(part_path, cache_path)
-                        asyncio.create_task(asyncio.to_thread(self._cleanup_bridge_cache))
+                        self._spawn_bg_task(asyncio.to_thread(self._cleanup_bridge_cache))
                     except Exception:
                         try:
                             os.remove(part_path)
@@ -293,6 +354,7 @@ class AudioBridge:
             await site.start()
             self._runner = runner
             self._site = site
+            self._spawn_bg_task(asyncio.to_thread(self._cleanup_bridge_cache))
             logger.info("AudioBridge listening on %s:%s (public: %s)", self.host, self.port, self.public_base_url)
             return True
         except Exception as e:
@@ -301,6 +363,17 @@ class AudioBridge:
             return False
 
     async def stop(self):
+        for proc in list(self._active_procs):
+            try:
+                if proc.returncode is None:
+                    proc.kill()
+            except Exception:
+                pass
+        self._active_procs.clear()
+        for t in list(self._bg_tasks):
+            if not t.done():
+                t.cancel()
+        self._bg_tasks.clear()
         if self._runner is not None:
             try:
                 await self._runner.cleanup()
