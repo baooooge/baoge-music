@@ -426,10 +426,12 @@ class PlayerControls(discord.ui.View):
         async with self.player.lock:
             self.player.autoplay = False
             self.player.loop_mode = "off"
+            self.player.current = None
+            self.player.current_meta = None
             self.player.stop_ticker()
+            self.player.destroy()
         await self.player.clear_panel_buttons()
         await self.player.disconnect_voice()
-        self.player.destroy()
         if hasattr(self.player.bot, "players") and self.player.bot.players.get(self.player.guild_id) is self.player:
             self.player.bot.players.pop(self.player.guild_id, None)
 
@@ -884,7 +886,7 @@ class GuildPlayer:
         if not target:
             return False
         if self.is_lavalink_vc(target):
-            return bool(getattr(target, "paused", False))
+            return bool(getattr(target, "playing", False) and getattr(target, "paused", False))
         return bool(target.is_paused())
 
     def get_elapsed_seconds(self) -> int:
@@ -1055,7 +1057,9 @@ class GuildPlayer:
         dur = int(self.current.get("duration") or 0)
         if dur > 0:
             seconds = min(seconds, max(0, dur - 1))
-        if self.is_lavalink_vc() and self.vc_is_connected():
+        if self.is_lavalink_vc():
+            if not self.vc_is_connected():
+                return
             try:
                 self._pending_seek_pos = seconds
                 self._pending_seek_at = time.time()
@@ -1125,8 +1129,12 @@ class GuildPlayer:
         if eq_name not in EQ_PRESETS:
             return
         self.current_eq = eq_name
-        if self.is_lavalink_vc() and self.vc_is_connected():
-            await self.apply_lavalink_eq(eq_name)
+        if self.is_lavalink_vc():
+            if self.vc_is_connected():
+                await self.apply_lavalink_eq(eq_name)
+            await self.update_panel_inplace(force=True)
+            return
+        if not self.current or self.current.get("is_live"):
             await self.update_panel_inplace(force=True)
             return
         elapsed = self.get_elapsed_seconds()
@@ -1993,7 +2001,7 @@ class GuildPlayer:
 
                 next_item = None
                 async with self.lock:
-                    if self.loop_mode == "single" and self.current_meta and not (self.queue and self.queue[0].get("_from_previous")):
+                    if self.loop_mode == "single" and self.current_meta and not (self.queue and (self.queue[0].get("_from_previous") or self.queue[0].get("_is_resumed_segment"))):
                         next_item = self._clean_loop_copy(self.current_meta)
                     elif self.queue:
                         next_item = self.queue.pop(0)
@@ -2204,7 +2212,8 @@ class GuildPlayer:
                         self._track_ended_with_error = False
                         fb_url = (self.current or {}).get("webpage_url") or next_item.get("webpage_url") or ""
                         if fb_url and ("youtube.com" in fb_url or "youtu.be" in fb_url):
-                            elapsed = self.get_elapsed_seconds()
+                            wall_elapsed = max(0.0, (self.pause_time if self.pause_time > 0.0 else time.time()) - self.track_start_time)
+                            elapsed = max(self.get_elapsed_seconds(), int(wall_elapsed))
                             exc_msg = getattr(self, "_last_track_exception_msg", "")
                             retry_item = dict(next_item)
                             if self.current:

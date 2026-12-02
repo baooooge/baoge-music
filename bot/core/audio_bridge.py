@@ -198,7 +198,7 @@ class AudioBridge:
         entry["created_at"] = time.monotonic()
 
         stream_url = entry["stream_url"]
-        is_uncacheable = bool(entry.get("is_live")) or ".m3u8" in stream_url.lower()
+        is_uncacheable = bool(entry.get("is_live"))
         if is_uncacheable:
             cache_path, part_path = None, None
         else:
@@ -272,6 +272,11 @@ class AudioBridge:
                             except Exception:
                                 pass
                             fh = None
+                            try:
+                                if os.path.isfile(part_path):
+                                    os.remove(part_path)
+                            except Exception:
+                                pass
                 await resp.write(chunk)
                 chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25.0)
 

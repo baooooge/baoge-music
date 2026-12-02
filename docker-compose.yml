@@ -19,6 +19,7 @@ services:
       - LAVALINK_ENABLED=${LAVALINK_ENABLED:-true}
       - LAVALINK_URI=http://lavalink:2333
       - LAVALINK_PASSWORD=${LAVALINK_PASSWORD:-youshallnotpass}
+      - AUDIO_BRIDGE_HOST=0.0.0.0
       - AUDIO_BRIDGE_PUBLIC_URL=${AUDIO_BRIDGE_PUBLIC_URL:-http://baoge-music:8765}
     depends_on:
       lavalink:

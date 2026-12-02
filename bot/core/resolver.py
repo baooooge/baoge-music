@@ -1,5 +1,6 @@
 import os
 import asyncio
+import copy
 import json
 import re
 import gzip
@@ -341,12 +342,12 @@ class UniversalResolver:
         is_cookie_blocked = time.time() < self._cookie_rate_limited_until
         with self._pool_lock:
             if is_cookie_blocked:
-                opts = dict(self.ydl_opts_meta)
+                opts = copy.deepcopy(self.ydl_opts_meta)
                 opts.pop("cookiefile", None)
                 return yt_dlp.YoutubeDL(opts)
             if self._meta_pool:
                 return self._meta_pool.pop()
-        return yt_dlp.YoutubeDL(self.ydl_opts_meta)
+        return yt_dlp.YoutubeDL(copy.deepcopy(self.ydl_opts_meta))
 
     def _release_ydl_meta(self, ydl_inst: yt_dlp.YoutubeDL):
         if time.time() < self._cookie_rate_limited_until:
@@ -371,12 +372,12 @@ class UniversalResolver:
         is_cookie_blocked = time.time() < self._cookie_rate_limited_until
         with self._pool_lock:
             if is_cookie_blocked:
-                opts = dict(self.ydl_opts_stream)
+                opts = copy.deepcopy(self.ydl_opts_stream)
                 opts.pop("cookiefile", None)
                 return yt_dlp.YoutubeDL(opts)
             if self._stream_pool:
                 return self._stream_pool.pop()
-        return yt_dlp.YoutubeDL(self.ydl_opts_stream)
+        return yt_dlp.YoutubeDL(copy.deepcopy(self.ydl_opts_stream))
 
     def _release_ydl_stream(self, ydl_inst: yt_dlp.YoutubeDL):
         if time.time() < self._cookie_rate_limited_until:
@@ -442,9 +443,24 @@ class UniversalResolver:
             await asyncio.sleep(0.5)
         await self.close()
 
+    @staticmethod
+    def _normalize_stream_cache_key(target: str) -> str:
+        clean_target = (target or "").strip()
+        if not clean_target:
+            return ""
+        if _url_host_matches(clean_target, ("youtube.com", "youtu.be")):
+            yt_m = re.search(r"(?:v=|youtu\.be/|/(?:shorts|embed|live)/)([0-9A-Za-z_-]{11})(?![0-9A-Za-z_-])", clean_target)
+            if yt_m:
+                clean_target = f"https://www.youtube.com/watch?v={yt_m.group(1)}"
+        return clean_target
+
     async def invalidate_stream_cache(self, target: str):
+        norm = self._normalize_stream_cache_key(target)
         async with self._cache_lock:
             self._stream_cache.pop(target, None)
+            if norm:
+                self._stream_cache.pop(norm, None)
+                self._stream_cache.pop(f"direct_yt:{norm}", None)
 
     async def get_search_suggestions(self, current: str) -> List[str]:
         if not current or current.startswith(("http://", "https://")):
@@ -488,6 +504,7 @@ class UniversalResolver:
 
         try:
             res = []
+            bili_m = re.search(r"https?://[^\s]+", query)
             if _url_host_matches(query, ("streetvoice.com",)):
                 res = await self._resolve_streetvoice(query)
             elif _url_host_matches(query, ("kkbox.com",)):
@@ -496,7 +513,9 @@ class UniversalResolver:
                 res = await self._resolve_spotify(query)
             elif _url_host_matches(query, ("music.apple.com",)):
                 res = await self._resolve_apple_music(query)
-            elif _url_host_matches(query, ("bilibili.com", "b23.tv")):
+            elif _url_host_matches(query, ("bilibili.com", "b23.tv")) or (
+                bili_m and _url_host_matches(bili_m.group(0), ("bilibili.com", "b23.tv"))
+            ):
                 res = await self._resolve_bilibili(query)
             else:
                 res = await self._resolve_raw_search(query, preload_stream=preload_stream)
@@ -2039,7 +2058,7 @@ class UniversalResolver:
                     self._cookie_rate_limited_until = time.time() + 1800
                     self._emit_bot_alert("YouTube bot/rate-limit triggered. Falling back to cookieless extraction; check cookies.txt.")
                 try:
-                    retry_opts = dict(self.ydl_opts_meta)
+                    retry_opts = copy.deepcopy(self.ydl_opts_meta)
                     retry_opts.pop("cookiefile", None)
                     if custom_playlistend is not None:
                         retry_opts["playlistend"] = custom_playlistend
@@ -2051,7 +2070,7 @@ class UniversalResolver:
                     pass
                 if "confirm your age" in err_msg or "sign in" in err_msg or "format is not available" in err_msg or "requested format" in err_msg:
                     try:
-                        retry_opts = dict(opts)
+                        retry_opts = copy.deepcopy(opts)
                         retry_opts.pop("cookiefile", None)
                         if custom_playlistend is not None:
                             retry_opts["playlistend"] = custom_playlistend
@@ -2185,10 +2204,7 @@ class UniversalResolver:
                 vid_id = chosen.get("id", "")
                 final_target = f"https://www.youtube.com/watch?v={vid_id}" if re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)) else (chosen.get("webpage_url") or chosen.get("url") or query)
                 if preload_stream:
-                    try:
-                        asyncio.create_task(self.get_live_stream(final_target))
-                    except Exception:
-                        pass
+                    self._spawn_bg_task(self.get_live_stream(final_target))
                 return [{
                     "title": chosen.get("title", query),
                     "search_query": final_target,
@@ -2419,15 +2435,11 @@ class UniversalResolver:
                 self._in_flight_streams.pop(cache_key, None)
 
     async def get_live_stream(self, target: str, expected_duration: int = 0) -> Optional[Dict[str, Any]]:
-        clean_target = (target or "").strip()
+        clean_target = self._normalize_stream_cache_key(target)
         if not clean_target:
             return None
         if clean_target.startswith(("http://", "https://")) and not await self._is_safe_public_url(clean_target):
             return None
-        if _url_host_matches(clean_target, ("youtube.com", "youtu.be")):
-            yt_m = re.search(r"(?:v=|youtu\.be/|/(?:shorts|embed|live)/)([0-9A-Za-z_-]{11})(?![0-9A-Za-z_-])", clean_target)
-            if yt_m:
-                clean_target = f"https://www.youtube.com/watch?v={yt_m.group(1)}"
 
         cache_key = clean_target
         now = time.time()
@@ -2547,7 +2559,7 @@ class UniversalResolver:
                         self._emit_bot_alert("YouTube bot/rate-limit triggered. Falling back to cookieless stream extraction; check cookies.txt.")
 
                     try:
-                        retry_opts = dict(self.ydl_opts_stream)
+                        retry_opts = copy.deepcopy(self.ydl_opts_stream)
                         retry_opts.pop("cookiefile", None)
                         retry_opts["source_address"] = "0.0.0.0"
                         retry_opts["format"] = "best/ba/b"
@@ -2561,7 +2573,7 @@ class UniversalResolver:
 
                     if "confirm your age" in err_msg or "sign in" in err_msg or "format is not available" in err_msg or "requested format" in err_msg:
                         try:
-                            retry_opts = dict(opts)
+                            retry_opts = copy.deepcopy(opts)
                             retry_opts.pop("cookiefile", None)
                             retry_opts["source_address"] = "0.0.0.0"
                             retry_opts["format"] = "best/ba/b"
@@ -3435,7 +3447,9 @@ class UniversalResolver:
     def get_cached_track_path(self, track_id: str) -> Optional[str]:
         if not track_id:
             return None
-        safe_id = re.sub(r"[^0-9A-Za-z_-]", "_", str(track_id))
+        safe_id = re.sub(r"[^0-9A-Za-z_-]", "_", str(track_id))[:80]
+        if not safe_id:
+            return None
         cache_dir = os.path.join("/app/uploads" if os.path.exists("/app/uploads") else "uploads", "cache")
         target_path = os.path.join(cache_dir, f"{safe_id}.audio")
         if os.path.exists(target_path) and os.path.getsize(target_path) > 10240:

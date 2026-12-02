@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libffi-dev \
     git \
+    gosu \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
@@ -23,6 +24,5 @@ RUN useradd --create-home --shell /bin/bash botuser && \
 
 COPY --chown=botuser:botuser bot/ ./bot/
 
-USER botuser
-
+ENTRYPOINT ["sh", "-c", "mkdir -p /app/data /app/uploads && chown -R botuser:botuser /app/data /app/uploads 2>/dev/null || true; exec gosu botuser \"$@\"", "--"]
 CMD ["python", "bot/main.py"]

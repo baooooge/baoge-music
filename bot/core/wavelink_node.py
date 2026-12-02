@@ -96,7 +96,7 @@ class WavelinkManager:
                     return node
                 await asyncio.sleep(0.1)
             raise ConnectionError(f"Lavalink node {uri} did not reach CONNECTED status (status={getattr(node, 'status', None)})")
-        except Exception:
+        except BaseException:
             await self._close_all_pool_nodes(extra_nodes=[node])
             raise
 
@@ -104,6 +104,9 @@ class WavelinkManager:
         self._refresh_config()
         if not self.enabled:
             return None
+
+        await self._close_all_pool_nodes()
+        self.node = None
 
         uris = [self.node_uri]
         if not os.path.exists("/.dockerenv") and "://lavalink:" in self.node_uri:

@@ -62,7 +62,7 @@ logging.getLogger("discord.player").setLevel(logging.WARNING)
 logging.getLogger("discord.app_commands.tree").addFilter(DiscordTimingNoiseFilter())
 
 LOCALES_DIR = "/app/bot/locales" if os.path.exists("/app/bot/locales") else os.path.join(os.path.dirname(__file__), "locales")
-COMMANDS_HASH_FILE = "/app/bot/.commands_hash" if os.path.exists("/app/bot") else os.path.join(os.path.dirname(__file__), ".commands_hash")
+COMMANDS_HASH_FILE = "/app/data/.commands_hash" if os.path.exists("/app/data") else os.path.join(os.path.dirname(__file__), ".commands_hash")
 GUILD_CMDS_CLEARED_FILE = os.path.join("/app/data" if os.path.exists("/app/data") else "data", ".guild_cmds_cleared")
 
 
@@ -376,6 +376,8 @@ class MusicBot(commands.Bot):
         )
 
     async def send_system_alert(self, message: str):
+        if not SUPPORT_GUILD_ID or not ALERT_CHANNEL_ID:
+            return
         now = time.time()
         if now - getattr(self, "_last_alert_time", 0.0) < 600:
             return
@@ -397,8 +399,9 @@ class MusicBot(commands.Bot):
                 channel = None
 
         if channel:
-            perms = channel.permissions_for(guild.me)
-            if perms.view_channel and perms.send_messages and perms.embed_links:
+            me = getattr(guild, "me", None) or (guild.get_member(self.user.id) if self.user and hasattr(guild, "get_member") else None)
+            perms = channel.permissions_for(me) if me is not None else None
+            if perms is None or (perms.view_channel and perms.send_messages and perms.embed_links):
                 embed = discord.Embed(
                     title="System Alert",
                     description=message,
@@ -1155,7 +1158,7 @@ async def play(interaction: discord.Interaction, search: str):
                 "en_US": "The bot is currently playing in another channel with active listeners and cannot be moved.",
                 "ja_JP": "ボットは現在他のチャンネルで再生中であり、リスナーがいるため移動できません。"
             }
-            return await interaction.followup.send(msgs.get(loc, "Bot is playing in another channel with listeners."), ephemeral=True)
+            return await interaction.followup.send(msgs.get(loc, "Bot is playing in another channel with listeners."))
         err_type = type(e).__name__
         err_body = str(e).strip()
         err_msg = f"{err_type}: {err_body}" if err_body else err_type
@@ -1389,6 +1392,11 @@ async def skipto(interaction: discord.Interaction, index: int):
         is_owner = (interaction.user.id == getattr(bot, "owner_id", None)) or (interaction.user.id in (getattr(bot, "owner_ids", None) or ()))
         is_requester = bool(player.current_meta and interaction.user.id == player.current_meta.get("requester_id"))
         if not (is_admin or is_owner or is_requester):
+            try:
+                is_owner = await bot.is_owner(interaction.user)
+            except Exception:
+                is_owner = False
+        if not (is_admin or is_owner or is_requester):
             denied_msgs = {
                 "zh_TW": "多人收聽時，僅管理員或當前曲目點播者可直接使用跳轉指令。",
                 "zh_CN": "多人收听时，仅管理员或当前曲目点播者可直接使用跳转指令。",
@@ -1460,10 +1468,12 @@ async def stop(interaction: discord.Interaction):
     async with player.lock:
         player.autoplay = False
         player.loop_mode = "off"
+        player.current = None
+        player.current_meta = None
         player.stop_ticker()
+        player.destroy()
     await player.clear_panel_buttons()
     await player.disconnect_voice()
-    player.destroy()
     if bot.players.get(interaction.guild_id) is player:
         bot.players.pop(interaction.guild_id, None)
     g_vc = interaction.guild.voice_client if interaction.guild else None

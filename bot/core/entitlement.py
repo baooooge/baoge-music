@@ -125,7 +125,7 @@ class EntitlementManager:
 
     async def _check_patron_status(self, user_id: int) -> Optional[bool]:
         if not self.support_guild_id or not self.patreon_role_id:
-            return False
+            return True
 
         now = time.monotonic()
         cached_entry = self._cache.get(user_id)
