@@ -7,6 +7,47 @@ import wavelink
 
 logger = logging.getLogger("baoge.wavelink")
 
+if wavelink is not None:
+    class SafeWavelinkPlayer(wavelink.Player):
+        async def on_voice_state_update(self, data, /) -> None:
+            await super().on_voice_state_update(data)
+            if data.get("channel_id"):
+                voice = self._voice_state.get("voice") or {}
+                if (
+                    voice.get("session_id")
+                    and voice.get("token")
+                    and voice.get("endpoint")
+                    and not self._connection_event.is_set()
+                ):
+                    await self._dispatch_voice_update()
+
+        async def connect(
+            self,
+            *,
+            timeout: float = 10.0,
+            reconnect: bool,
+            self_deaf: bool = False,
+            self_mute: bool = False,
+        ) -> None:
+            try:
+                await super().connect(
+                    timeout=timeout,
+                    reconnect=reconnect,
+                    self_deaf=self_deaf,
+                    self_mute=self_mute,
+                )
+            except wavelink.ChannelTimeoutException:
+                try:
+                    await self.disconnect()
+                except Exception:
+                    try:
+                        self.cleanup()
+                    except Exception:
+                        pass
+                raise
+else:
+    SafeWavelinkPlayer = None
+
 LAVALINK_EQ_PRESETS: Dict[str, List[Dict[str, Any]]] = {
     "flat": [],
     "bass": [

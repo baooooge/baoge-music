@@ -37,7 +37,7 @@ from core.player import GuildPlayer, QueuePaginator, EQ_LABELS
 from core.security import SecurityGateway
 from core.entitlement import EntitlementManager
 from core.voice_reaper import VoiceReaper
-from core.wavelink_node import WavelinkManager
+from core.wavelink_node import WavelinkManager, SafeWavelinkPlayer
 from core.audio_bridge import AudioBridge
 from core.command_i18n import CommandTranslator, T, get_localization_hash
 from core.stats import PlayStatsManager
@@ -1077,10 +1077,30 @@ async def play(interaction: discord.Interaction, search: str):
         limit_val = 200 if is_patron else 100
         return await interaction.followup.send(bot.i18n.get("USER_QUOTA_REACHED", loc, limit=limit_val))
 
+    _timeout_excs = (asyncio.TimeoutError, TimeoutError) + ((wavelink.ChannelTimeoutException,) if wavelink is not None else ())
+
     async def _connect_vc(target_channel):
         if bot.wavelink_manager.is_connected() and wavelink is not None:
-            return await target_channel.connect(cls=wavelink.Player, self_deaf=True, timeout=20.0, reconnect=True)
-        return await target_channel.connect(self_deaf=True, timeout=20.0, reconnect=True)
+            wl_cls = SafeWavelinkPlayer or wavelink.Player
+            return await target_channel.connect(cls=wl_cls, self_deaf=True, timeout=12.0, reconnect=True)
+        return await target_channel.connect(self_deaf=True, timeout=12.0, reconnect=True)
+
+    async def _reset_stale_voice(guild_obj, stale_vc=None):
+        if stale_vc is not None:
+            try:
+                await stale_vc.disconnect(force=True)
+            except Exception:
+                pass
+            try:
+                if hasattr(stale_vc, "cleanup"):
+                    stale_vc.cleanup()
+            except Exception:
+                pass
+        if guild_obj is not None:
+            try:
+                await guild_obj.change_voice_state(channel=None)
+            except Exception:
+                pass
 
     async def _ensure_voice_connection():
         async with player.connect_lock:
@@ -1095,16 +1115,11 @@ async def play(interaction: discord.Interaction, search: str):
                 return
 
             if vc and not player.vc_is_connected(vc):
-                try:
-                    await vc.disconnect(force=True)
-                except Exception:
-                    pass
-                try:
-                    if hasattr(vc, "cleanup"):
-                        vc.cleanup()
-                except Exception:
-                    pass
-                await asyncio.sleep(0.3)
+                await _reset_stale_voice(interaction.guild, vc)
+                await asyncio.sleep(0.4)
+            elif vc is None and interaction.guild and interaction.guild.me and interaction.guild.me.voice is not None:
+                await _reset_stale_voice(interaction.guild, None)
+                await asyncio.sleep(0.4)
 
             try:
                 player.voice_client = await _connect_vc(voice_channel)
@@ -1119,17 +1134,14 @@ async def play(interaction: discord.Interaction, search: str):
                             raise RuntimeError("CHANNEL_OCCUPIED")
                         await vc.move_to(voice_channel)
                     return
-                if vc:
-                    try:
-                        await vc.disconnect(force=True)
-                    except Exception:
-                        pass
-                    try:
-                        if hasattr(vc, "cleanup"):
-                            vc.cleanup()
-                    except Exception:
-                        pass
+                await _reset_stale_voice(interaction.guild, vc)
                 await asyncio.sleep(0.5)
+                player.voice_client = await _connect_vc(voice_channel)
+                return
+            except _timeout_excs:
+                stale_vc = interaction.guild.voice_client if interaction.guild else None
+                await _reset_stale_voice(interaction.guild, stale_vc)
+                await asyncio.sleep(0.6)
                 player.voice_client = await _connect_vc(voice_channel)
                 return
 
@@ -1146,8 +1158,14 @@ async def play(interaction: discord.Interaction, search: str):
 
     try:
         await voice_task
-    except (asyncio.TimeoutError, TimeoutError):
+    except _timeout_excs as e:
         resolve_task.cancel()
+        logging.getLogger("discord.voice_state").warning(
+            "Voice connection timed out in guild %s (%s): %s",
+            interaction.guild_id,
+            getattr(voice_channel, "name", voice_channel.id),
+            e,
+        )
         return await interaction.followup.send(bot.i18n.get("VOICE_CONNECT_TIMEOUT", loc))
     except Exception as e:
         resolve_task.cancel()
@@ -1821,13 +1839,25 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
             try:
                 if not player.voice_client or not player.vc_is_connected():
                     if getattr(bot_instance, "wavelink_manager", None) and bot_instance.wavelink_manager.is_connected() and wavelink is not None:
+                        wl_cls = SafeWavelinkPlayer or wavelink.Player
                         player.voice_client = await asyncio.wait_for(
-                            v_channel.connect(cls=wavelink.Player, self_deaf=True, reconnect=True),
+                            v_channel.connect(cls=wl_cls, self_deaf=True, timeout=10.0, reconnect=True),
                             timeout=10.0,
                         )
                     else:
-                        player.voice_client = await asyncio.wait_for(v_channel.connect(self_deaf=True), timeout=10.0)
+                        player.voice_client = await asyncio.wait_for(v_channel.connect(self_deaf=True, timeout=10.0), timeout=10.0)
             except Exception:
+                stale_vc = guild.voice_client
+                if stale_vc and not player.vc_is_connected(stale_vc):
+                    try:
+                        await stale_vc.disconnect(force=True)
+                    except Exception:
+                        pass
+                    try:
+                        if hasattr(stale_vc, "cleanup"):
+                            stale_vc.cleanup()
+                    except Exception:
+                        pass
                 player.destroy()
                 if bot_instance.players.get(guild_id) is player:
                     bot_instance.players.pop(guild_id, None)
@@ -1868,7 +1898,7 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
     await asyncio.gather(*tasks, return_exceptions=True)
 
 async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
-    global GuildPlayer, QueuePaginator, UniversalResolver, EQ_LABELS, WavelinkManager
+    global GuildPlayer, QueuePaginator, UniversalResolver, EQ_LABELS, WavelinkManager, SafeWavelinkPlayer
     try:
         import importlib
         import core.wavelink_node
@@ -1879,6 +1909,7 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
         importlib.reload(core.resolver)
         importlib.reload(core.player)
         WavelinkManager = core.wavelink_node.WavelinkManager
+        SafeWavelinkPlayer = core.wavelink_node.SafeWavelinkPlayer
         UniversalResolver = core.resolver.UniversalResolver
         GuildPlayer = core.player.GuildPlayer
         QueuePaginator = core.player.QueuePaginator
