@@ -1458,37 +1458,54 @@ class GuildPlayer:
         if not stream_meta or not stream_meta.get("stream_url"):
             return None
 
-        stream_url = stream_meta["stream_url"]
-        playable = None
-        used_bridge = False
+        async def _try_load_stream(s_meta: Optional[Dict[str, Any]], use_bridge_only: bool):
+            if not s_meta or not s_meta.get("stream_url"):
+                return None, False, ""
+            s_url = s_meta["stream_url"]
+            loaded_playable = None
+            loaded_bridge = False
 
-        if not prefer_bridge and ".m3u8" not in stream_url.lower():
-            try:
-                found = await wavelink.Playable.search(stream_url)
-                cands = self._extract_lavalink_candidates(found)
-                playable = cands[0] if cands else None
-            except Exception:
-                playable = None
-
-        if playable is None:
-            bridge = getattr(self.bot, "audio_bridge", None)
-            if bridge and bridge.is_running:
+            if not use_bridge_only and ".m3u8" not in s_url.lower():
                 try:
-                    fb_pre = fallback_item or {}
-                    bridge_url = bridge.register_stream(
-                        stream_url,
-                        http_headers=stream_meta.get("http_headers") or {},
-                        track_id=stream_meta.get("id") or fb_pre.get("id"),
-                        is_live=bool(stream_meta.get("is_live", False)),
-                        source_prefix="yt",
-                    )
-                    found = await wavelink.Playable.search(bridge_url)
+                    found = await wavelink.Playable.search(s_url)
                     cands = self._extract_lavalink_candidates(found)
-                    playable = cands[0] if cands else None
-                    if playable is not None:
-                        used_bridge = True
+                    loaded_playable = cands[0] if cands else None
                 except Exception:
-                    playable = None
+                    loaded_playable = None
+
+            if loaded_playable is None:
+                bridge = getattr(self.bot, "audio_bridge", None)
+                if bridge and bridge.is_running:
+                    try:
+                        fb_pre = fallback_item or {}
+                        bridge_url = bridge.register_stream(
+                            s_url,
+                            http_headers=s_meta.get("http_headers") or {},
+                            track_id=s_meta.get("id") or fb_pre.get("id"),
+                            is_live=bool(s_meta.get("is_live", False)),
+                            source_prefix="yt",
+                        )
+                        found = await wavelink.Playable.search(bridge_url)
+                        cands = self._extract_lavalink_candidates(found)
+                        loaded_playable = cands[0] if cands else None
+                        if loaded_playable is not None:
+                            loaded_bridge = True
+                    except Exception:
+                        loaded_playable = None
+            return loaded_playable, loaded_bridge, s_url
+
+        playable, used_bridge, stream_url = await _try_load_stream(stream_meta, prefer_bridge)
+        if playable is None:
+            alt_meta = await self.resolver.get_youtube_direct_stream(
+                yt_url, force_refresh=True, prefer_alt_client=True
+            )
+            if alt_meta and alt_meta.get("stream_url"):
+                alt_playable, alt_bridge, alt_url = await _try_load_stream(alt_meta, prefer_bridge)
+                if alt_playable is not None:
+                    stream_meta = alt_meta
+                    playable = alt_playable
+                    used_bridge = alt_bridge
+                    stream_url = alt_url
 
         if playable is None:
             return None

@@ -2300,7 +2300,12 @@ class UniversalResolver:
         self._sponsorblock_cache[video_id] = offset
         return offset
 
-    async def get_youtube_direct_stream(self, target_url: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
+    async def get_youtube_direct_stream(
+        self,
+        target_url: str,
+        force_refresh: bool = False,
+        prefer_alt_client: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         clean_target = (target_url or "").strip()
         if not clean_target:
             return None
@@ -2339,36 +2344,35 @@ class UniversalResolver:
             loop = asyncio.get_running_loop()
 
             def _extract_direct() -> Optional[Dict[str, Any]]:
-                strategies = [
-                    {
-                        "format": "bestaudio[acodec=opus]/bestaudio/best",
-                        "noplaylist": True,
-                        "skip_download": True,
-                        "quiet": True,
-                        "no_warnings": True,
-                        "logger": YtdlSilentLogger(),
-                        "socket_timeout": 6,
-                        "source_address": "0.0.0.0",
+                default_strategy = {
+                    "format": "bestaudio[acodec=opus]/bestaudio/best",
+                    "noplaylist": True,
+                    "skip_download": True,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "logger": YtdlSilentLogger(),
+                    "socket_timeout": 6,
+                    "source_address": "0.0.0.0",
+                }
+                android_strategy = {
+                    "format": "bestaudio/best",
+                    "noplaylist": True,
+                    "skip_download": True,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "logger": YtdlSilentLogger(),
+                    "socket_timeout": 5,
+                    "source_address": "0.0.0.0",
+                    "extractor_args": {
+                        "youtube": {
+                            "player_client": ["android"],
+                            "player_skip": ["webpage", "configs", "js"],
+                        }
                     },
-                    {
-                        "format": "bestaudio/best",
-                        "noplaylist": True,
-                        "skip_download": True,
-                        "quiet": True,
-                        "no_warnings": True,
-                        "logger": YtdlSilentLogger(),
-                        "socket_timeout": 5,
-                        "source_address": "0.0.0.0",
-                        "extractor_args": {
-                            "youtube": {
-                                "player_client": ["android"],
-                                "player_skip": ["webpage", "configs", "js"],
-                            }
-                        },
-                    },
-                ]
+                }
+                cookie_strategy = None
                 if self.cookie_path and now >= getattr(self, "_cookie_rate_limited_until", 0.0):
-                    strategies.append({
+                    cookie_strategy = {
                         "format": "bestaudio[acodec=opus]/bestaudio/best",
                         "noplaylist": True,
                         "skip_download": True,
@@ -2378,7 +2382,12 @@ class UniversalResolver:
                         "socket_timeout": 6,
                         "source_address": "0.0.0.0",
                         "cookiefile": self.cookie_path,
-                    })
+                    }
+
+                if prefer_alt_client:
+                    strategies = [s for s in (android_strategy, cookie_strategy, default_strategy) if s is not None]
+                else:
+                    strategies = [s for s in (default_strategy, android_strategy, cookie_strategy) if s is not None]
 
                 for opts in strategies:
                     try:
@@ -2415,7 +2424,7 @@ class UniversalResolver:
                 "stream_url": info["url"],
                 "is_live": bool(info.get("is_live", False)),
                 "start_offset": 0.0,
-                "http_headers": {},
+                "http_headers": dict(info.get("http_headers") or {}),
             }
             async with self._cache_lock:
                 if len(self._stream_cache) > 2000:

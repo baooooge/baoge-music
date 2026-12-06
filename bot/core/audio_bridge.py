@@ -166,11 +166,13 @@ class AudioBridge:
 
         if stream_url.startswith(("http://", "https://")):
             args.extend([
+                "-probesize", "262144",
+                "-analyzeduration", "1500000",
                 "-reconnect", "1",
                 "-reconnect_streamed", "1",
                 "-reconnect_on_network_error", "1",
-                "-reconnect_on_http_error", "4xx,5xx",
-                "-reconnect_delay_max", "5",
+                "-reconnect_on_http_error", "5xx,429",
+                "-reconnect_delay_max", "2",
             ])
 
         args.extend([
@@ -180,6 +182,7 @@ class AudioBridge:
             "-b:a", "128k",
             "-ar", "48000",
             "-ac", "2",
+            "-flush_packets", "1",
             "-f", "ogg",
             "pipe:1",
         ])
