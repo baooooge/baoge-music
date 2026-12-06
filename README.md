@@ -24,7 +24,7 @@ License: AGPL-3.0
 BaoGe Music Bot is a self-hosted Discord music bot engineered for stability, multi-platform support, dynamic DSP filtering, and studio audio purity.
 
 ### Key Features
-* Hybrid Audio Architecture (v3.0.1): Runs on Lavalink 4.2+ (DAVE E2EE voice, pure Opus streaming, 15-band instant DSP EQ, 0ms pre-resolved track transitions) paired with an internal HTTP AudioBridge for custom-header/HLS streams (StreetVoice, Bilibili) and automatic standalone FFmpeg fallback.
+* Hybrid Audio Architecture (v3.1.1): Runs on Lavalink 4.2+ (DAVE E2EE voice, pure Opus streaming, 15-band instant DSP EQ, 0ms pre-resolved track transitions) paired with an internal HTTP AudioBridge for custom-header/HLS streams (StreetVoice, Bilibili) and automatic standalone FFmpeg fallback.
 * Multi-Platform Support: YouTube, YouTube Music, Bilibili, StreetVoice (HLS direct extraction), KKBOX (Widget & API parsing), Spotify (ISRC + scraper), Apple Music, SoundCloud.
 * Audio Purity Filter: Two-tier track matching (`track_name`/`artist_name`/`isrc` + CJK Simplified/Traditional normalization) that excludes live covers and off-duration edits.
 * Smart Autoplay: Automatically transitions into official radio recommendations when the queue ends.
@@ -51,7 +51,7 @@ BaoGe Music Bot is a self-hosted Discord music bot engineered for stability, mul
 * `/play <search>`: Stream audio from title or supported URL.
 * `/lyrics [query] [artist]`: Fetch synchronized/plain lyrics for the current track or a query.
 * `/language` (`/lg`): Change server interface language.
-* `/nowplaying`: Display current audio track information.
+* `/nowplaying` (`/np`): Display live playback progress bar, refresh button, and track information.
 * `/queue`: View paginated playback queue.
 * `/top [scope]`: View monthly or all-time top music charts.
 * `/seek <timestamp>`: Seek playback position (e.g. `1:30` or `90`).
@@ -87,7 +87,7 @@ Under AGPL-3.0 Section 7, all distributions, forks, and deployments must retain 
 BaoGe Music Bot 是一款專為錄音室級高保真音質設計的 Discord 音樂機器人，具備全平台解析、原音純化演算法與動態控制面板。
 
 ### 核心功能
-* 混合高音質引擎 (v3.0.1)：以原生 Lavalink 4.2+（支援 Discord DAVE E2EE 語音、純 Opus 直通串流、15 段即時硬體 DSP EQ、背景預解析秒切）為核心，搭配內部 HTTP `AudioBridge` 支援街聲與 B 站等自訂標頭串流，並保留獨立 FFmpeg 自動備援。
+* 混合高音質引擎 (v3.1.1)：以原生 Lavalink 4.2+（支援 Discord DAVE E2EE 語音、純 Opus 直通串流、15 段即時硬體 DSP EQ、背景預解析秒切）為核心，搭配內部 HTTP `AudioBridge` 支援街聲與 B 站等自訂標頭串流，並保留獨立 FFmpeg 自動備援。
 * 全平台音訊支援：原生支援 YouTube、YouTube Music、Bilibili、StreetVoice（街聲 HLS 直鏈）、KKBOX、Spotify（ISRC + 結構化匹配）、Apple Music 與 SoundCloud。
 * 智慧曲目純化與繁簡同義匹配：結合 `track_name` / `artist_name` / `isrc` 結構化評分與繁簡中文正規化，排除非官方翻唱與版本誤差。
 * 智慧電台續播：播放清單播畢後，自動銜接官方廣播推薦曲目，音樂不中斷。
@@ -114,7 +114,7 @@ BaoGe Music Bot 是一款專為錄音室級高保真音質設計的 Discord 音�
 * `/play <歌名/網址>`：播放指定歌曲或平台播放清單。
 * `/lyrics [歌名] [歌手]`：查詢目前播放歌曲或指定曲目的歌詞。
 * `/language` (`/lg`)：設定伺服器介面語言。
-* `/nowplaying`：查看當前播放曲目詳細資訊。
+* `/nowplaying` (`/np`)：查看當前即時播放進度條（附刷新按鈕）與曲目詳細資訊。
 * `/queue`：查看分頁待播清單。
 * `/top [範圍]`：查看本服本月、本服歷史或全站本月熱門點播榜。
 * `/seek <時間>`：跳轉播放進度（例：`1:30` 或 `90`）。
@@ -150,7 +150,7 @@ BaoGe Music Bot 是一款專為錄音室級高保真音質設計的 Discord 音�
 BaoGe Music Bot 是一款专为录音室级高保真音质设计的 Discord 音乐机器人，具备全平台解析、原音纯化算法与动态控制面板。
 
 ### 核心功能
-* 混合高音质引擎 (v3.1.0)：以原生 Lavalink 4.2+（支持 Discord DAVE E2EE 语音、纯 Opus 直通串流、15 段即时硬件 DSP EQ）为核心，搭配内部 HTTP `AudioBridge` 支持街声与 B 站等自定义请求头串流，并保留独立 FFmpeg 自动备用。
+* 混合高音质引擎 (v3.1.1)：以原生 Lavalink 4.2+（支持 Discord DAVE E2EE 语音、纯 Opus 直通串流、15 段即时硬件 DSP EQ）为核心，搭配内部 HTTP `AudioBridge` 支持街声与 B 站等自定义请求头串流，并保留独立 FFmpeg 自动备用。
 * 全平台音频支持：原生解析 YouTube、YouTube Music、Bilibili、StreetVoice（街声 HLS 直链）、KKBOX（Widget 穿透）、Spotify、Apple Music 与 SoundCloud。
 * 原音纯化过滤器：自动过滤现场演唱（Live）、非官方翻唱（Cover）与杂音，确保输出高音质母带。
 * 智能电台续播：播放列表播毕后，自动衔接官方广播推荐曲目，音乐不中断。
@@ -177,7 +177,7 @@ BaoGe Music Bot 是一款专为录音室级高保真音质设计的 Discord 音�
 * `/play <歌名/网址>`：播放指定歌曲或平台播放列表。
 * `/lyrics [歌名] [歌手]`：查询当前播放歌曲或指定曲目的歌词。
 * `/language` (`/lg`)：设置服务器界面语言。
-* `/nowplaying`：查看当前播放曲目详细信息。
+* `/nowplaying` (`/np`)：查看当前实时播放进度条（附刷新按钮）与曲目详细信息。
 * `/queue`：查看分页待播列表。
 * `/top [范围]`：查看本服本月、本服历史或全站本月热门点播榜。
 * `/seek <时间>`：跳转播放进度（例如：`1:30` 或 `90`）。
@@ -213,7 +213,7 @@ BaoGe Music Bot 是一款专为录音室级高保真音质设计的 Discord 音�
 BaoGe Music Bot は、スタジオ品質の高音質再生、マルチプラットフォーム解析、および直感的な操作パネルを備えた Discord 音楽ボットです。
 
 ### 主な功能
-* ハイブリッド高音質エンジン (v3.1.0): Lavalink 4.2+（DAVE E2EE 音声、Opus ストリーミング、15 バンド DSP EQ）と内部 HTTP `AudioBridge`（StreetVoice / Bilibili 用）および自動 FFmpeg フォールバックで構成。
+* ハイブリッド高音質エンジン (v3.1.1): Lavalink 4.2+（DAVE E2EE 音声、Opus ストリーミング、15 バンド DSP EQ）と内部 HTTP `AudioBridge`（StreetVoice / Bilibili 用）および自動 FFmpeg フォールバックで構成。
 * マルチプラットフォーム対応: YouTube、YouTube Music、Bilibili、StreetVoice（HLS 直リンク抽出）、KKBOX（Widget 解析）、Spotify、Apple Music、SoundCloud。
 * ピュアオーディオフィルター: ライブ録音（Live）や非公式カバー（Cover）を自動除外し、スタジオマスター音源を再生。
 * 自動連続再生: キュー終了時に公式ラジオミックスから推薦曲を自動再生。
@@ -240,7 +240,7 @@ BaoGe Music Bot は、スタジオ品質の高音質再生、マルチプラッ�
 * `/play <曲名/URL>`: 曲やプレイリストの再生。
 * `/lyrics [曲名] [アーティスト]`: 再生中または指定した曲の歌詞を表示。
 * `/language` (`/lg`): サーバー言語の設定。
-* `/nowplaying`: 現在再生中の曲情報の表示。
+* `/nowplaying` (`/np`): 現在再生中の進捗バー（更新ボタン付き）と曲情報を表示。
 * `/queue`: 待機キューの確認。
 * `/top [範囲]`: サーバー内・全体のおすすめ再生ランキングを表示。
 * `/seek <時間>`: 再生位置の指定（例: `1:30` または `90`）。
