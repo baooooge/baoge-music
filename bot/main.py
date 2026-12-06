@@ -1511,32 +1511,124 @@ async def queue(interaction: discord.Interaction):
     paginator = QueuePaginator(player.queue if player else [], player.current if player else None, locale=loc)
     await interaction.response.send_message(embed=paginator.make_embed(), view=paginator)
 
-@bot.tree.command(name="nowplaying", description=T("Show details for the currently playing track", "cmd_nowplaying"))
-@app_commands.guild_only()
-async def nowplaying(interaction: discord.Interaction):
+def _format_np_ts(seconds: int) -> str:
+    sec = max(0, int(seconds))
+    if sec >= 3600:
+        return f"{sec // 3600}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def _build_nowplaying_embed(player: GuildPlayer, loc: str) -> discord.Embed:
+    curr = player.current or {}
+    is_paused = player.vc_is_paused() if hasattr(player, "vc_is_paused") else False
+    safe_title = str(curr.get("title") or "Unknown").replace("[", "\\[").replace("]", "\\]")
+    web_url = str(curr.get("webpage_url") or "")
+    desc = f"[{safe_title}]({web_url})" if web_url.startswith("http") else safe_title
+    embed = discord.Embed(
+        title=bot.i18n.get("PANEL_TITLE_PAUSED" if is_paused else "PANEL_TITLE", loc),
+        description=desc[:4000],
+        color=0xf39c12 if is_paused else 0x3498db,
+    )
+    thumb = curr.get("thumbnail") or ""
+    if thumb.startswith("http"):
+        embed.set_thumbnail(url=thumb)
+
+    elapsed = player.get_elapsed_seconds()
+    dur_sec = int(curr.get("duration") or 0)
+    icon = "⏸️" if is_paused else "▶️"
+    if curr.get("is_live"):
+        progress_val = f"🔴 **{bot.i18n.get('PANEL_LIVE', loc)}** • `{_format_np_ts(elapsed)}`"
+    elif dur_sec > 0:
+        clamped = min(max(0, elapsed), dur_sec)
+        bar_len = 14
+        knob = min(bar_len - 1, int((clamped / dur_sec) * bar_len))
+        bar = "━" * knob + "🔘" + "─" * (bar_len - 1 - knob)
+        pct = min(100, int((clamped / dur_sec) * 100))
+        progress_val = f"{icon} `{bar}` `{_format_np_ts(clamped)} / {_format_np_ts(dur_sec)}` ({pct}%)"
+    else:
+        progress_val = f"{icon} `{_format_np_ts(elapsed)} / --:--`"
+
+    embed.add_field(name=bot.i18n.get("PANEL_PROGRESS", loc), value=progress_val, inline=False)
+    embed.add_field(name=bot.i18n.get("PANEL_UPLOADER", loc), value=(curr.get("uploader") or "Unknown")[:1024], inline=True)
+    embed.add_field(name=bot.i18n.get("PANEL_VOLUME", loc), value=f"{int(player.volume * 100)}%", inline=True)
+    embed.add_field(name=bot.i18n.get("PANEL_QUEUE", loc), value=f"{len(player.queue)}", inline=True)
+
+    loop_labels = {"off": bot.i18n.get("MODE_OFF", loc), "single": bot.i18n.get("MODE_SINGLE", loc), "queue": bot.i18n.get("MODE_QUEUE", loc)}
+    footer_parts = []
+    if player.current_meta and "requester_name" in player.current_meta:
+        footer_parts.append(bot.i18n.get("PANEL_REQUESTER", loc, user=player.current_meta.get("requester_name", "Unknown")))
+    footer_parts.append(f"{bot.i18n.get('PANEL_LOOP', loc)}: {loop_labels.get(player.loop_mode, 'Off')}")
+    embed.set_footer(text=" • ".join(footer_parts)[:2048])
+    return embed
+
+
+class NowPlayingView(discord.ui.View):
+    def __init__(self, guild_id: int, loc: str):
+        super().__init__(timeout=300.0)
+        self.guild_id = guild_id
+        self.loc = loc
+        self.message: Optional[discord.Message] = None
+        self.refresh_btn.label = bot.i18n.get("BTN_REFRESH", loc)
+
+    @discord.ui.button(emoji="🔄", style=discord.ButtonStyle.secondary)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+        ok, remaining = bot.security_gateway.enforce_cooldown(interaction.user.id, action_type="np_refresh", window=1.5)
+        if not ok:
+            return await interaction.response.send_message(
+                bot.i18n.get("RATE_LIMITED", loc, time=f"{remaining:.1f}"),
+                ephemeral=True,
+            )
+        player = bot.players.get(self.guild_id)
+        if not player or not player.current:
+            self.stop()
+            return await interaction.response.edit_message(
+                content=bot.i18n.get("CMD_NO_TRACK", loc),
+                embed=None,
+                view=None,
+            )
+        self.loc = loc
+        self.refresh_btn.label = bot.i18n.get("BTN_REFRESH", loc)
+        embed = _build_nowplaying_embed(player, loc)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    async def on_timeout(self):
+        for item in self.children:
+            if hasattr(item, "disabled"):
+                item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except (discord.HTTPException, discord.NotFound):
+                pass
+
+
+async def _handle_nowplaying(interaction: discord.Interaction):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.players.get(interaction.guild_id)
     if not player or not player.current:
         return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     if interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
-    curr = player.current
-    safe_title = str(curr.get("title") or "Unknown").replace("[", "\\[").replace("]", "\\]")
-    web_url = str(curr.get("webpage_url") or "")
-    desc = f"[{safe_title}]({web_url})" if web_url.startswith("http") else safe_title
-    embed = discord.Embed(
-        title=bot.i18n.get("PANEL_TITLE", loc),
-        description=desc[:4000],
-        color=0x3498db
-    )
-    thumb = curr.get("thumbnail") or ""
-    if thumb:
-        embed.set_thumbnail(url=thumb)
-    dur_sec = int(curr.get("duration") or 0)
-    duration = bot.i18n.get("PANEL_LIVE", loc) if curr.get("is_live") else (f"{dur_sec // 60:02d}:{dur_sec % 60:02d}" if dur_sec > 0 else "--:--")
-    embed.add_field(name=bot.i18n.get("PANEL_UPLOADER", loc), value=(curr.get("uploader") or "Unknown")[:1024], inline=True)
-    embed.add_field(name=bot.i18n.get("PANEL_DURATION", loc), value=duration, inline=True)
-    await interaction.response.send_message(embed=embed)
+    embed = _build_nowplaying_embed(player, loc)
+    view = NowPlayingView(interaction.guild_id, loc)
+    await interaction.response.send_message(embed=embed, view=view)
+    try:
+        view.message = await interaction.original_response()
+    except Exception:
+        pass
+
+
+@bot.tree.command(name="nowplaying", description=T("Show playback progress and details for the current track", "cmd_nowplaying"))
+@app_commands.guild_only()
+async def nowplaying(interaction: discord.Interaction):
+    await _handle_nowplaying(interaction)
+
+
+@bot.tree.command(name="np", description=T("Show playback progress for the current track (short alias)", "cmd_np"))
+@app_commands.guild_only()
+async def np(interaction: discord.Interaction):
+    await _handle_nowplaying(interaction)
 
 @bot.tree.command(name="lyrics", description=T("View lyrics for the current track or a song query", "cmd_lyrics"))
 @app_commands.describe(

@@ -69,9 +69,14 @@ COMMAND_LOCALIZATIONS: Dict[str, Dict[discord.Locale, str]] = {
         discord.Locale.japanese: "現在の再生キューを表示します",
     },
     "cmd_nowplaying": {
-        discord.Locale.taiwan_chinese: "查看當前播放曲目資訊",
-        discord.Locale.chinese: "查看当前播放曲目信息",
-        discord.Locale.japanese: "再生中の曲の詳細を表示します",
+        discord.Locale.taiwan_chinese: "查看當前播放進度與曲目資訊",
+        discord.Locale.chinese: "查看当前播放进度与曲目信息",
+        discord.Locale.japanese: "再生中の曲の進捗と詳細を表示します",
+    },
+    "cmd_np": {
+        discord.Locale.taiwan_chinese: "查看當前播放進度與曲目資訊（簡寫）",
+        discord.Locale.chinese: "查看当前播放进度与曲目信息（缩写）",
+        discord.Locale.japanese: "再生中の曲の進捗と詳細を表示します（短縮）",
     },
     "cmd_lyrics": {
         discord.Locale.taiwan_chinese: "查詢當前歌曲或指定歌名的歌詞",
