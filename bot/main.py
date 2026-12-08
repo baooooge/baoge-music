@@ -38,6 +38,7 @@ from core.security import SecurityGateway
 from core.entitlement import EntitlementManager
 from core.voice_reaper import VoiceReaper
 from core.wavelink_node import WavelinkManager, SafeWavelinkPlayer
+from core.pot_manager import PotTokenManager
 from core.audio_bridge import AudioBridge
 from core.command_i18n import CommandTranslator, T, get_localization_hash
 from core.stats import PlayStatsManager
@@ -248,6 +249,7 @@ class MusicBot(commands.Bot):
             is_247_predicate=lambda gid: bool((p := self.players.get(gid)) and not p.auto_disconnect)
         )
         self.wavelink_manager = WavelinkManager(self)
+        self.pot_manager = PotTokenManager(self, self.wavelink_manager)
         self.audio_bridge = AudioBridge()
         self.play_stats = PlayStatsManager()
         self.tree.on_error = self.on_tree_error
@@ -424,6 +426,8 @@ class MusicBot(commands.Bot):
             self.status_task.cancel()
         if hasattr(self, "resolver") and self.resolver and hasattr(self.resolver, "close"):
             await self.resolver.close()
+        if hasattr(self, "pot_manager") and self.pot_manager:
+            await self.pot_manager.close()
         if hasattr(self, "wavelink_manager") and self.wavelink_manager:
             await self.wavelink_manager.close()
         if hasattr(self, "audio_bridge") and self.audio_bridge:
@@ -549,6 +553,8 @@ class MusicBot(commands.Bot):
         async def _on_lavalink_connected():
             if hasattr(self, "audio_bridge") and self.audio_bridge and not self.audio_bridge.is_running:
                 await self.audio_bridge.start()
+            if hasattr(self, "pot_manager") and self.pot_manager:
+                self.pot_manager.trigger_refresh()
             print(f"Audio Backend: Lavalink 4.2+ ({self.wavelink_manager.node_uri}) + AudioBridge")
 
         if self.wavelink_manager.is_connected():
@@ -556,6 +562,8 @@ class MusicBot(commands.Bot):
         else:
             print("Audio Backend: Standalone FFmpeg (Lavalink auto-reconnect active)")
         self.wavelink_manager.start_reconnect_loop(on_connected=_on_lavalink_connected)
+        if hasattr(self, "pot_manager") and self.pot_manager:
+            self.pot_manager.start()
         self.entitlement_manager.start_reconciliation()
 
     @staticmethod
@@ -909,6 +917,8 @@ class MusicBot(commands.Bot):
         print(f"[Lavalink] Node ready ({uri}, resumed={resumed})")
         if hasattr(self, "audio_bridge") and self.audio_bridge and not self.audio_bridge.is_running:
             await self.audio_bridge.start()
+        if not resumed and hasattr(self, "pot_manager") and self.pot_manager:
+            self.pot_manager.trigger_refresh()
 
     def get_player(self, guild_id: int) -> GuildPlayer:
         if guild_id not in self.players:
@@ -1319,6 +1329,8 @@ async def seek(interaction: discord.Interaction, timestamp: str):
         seconds = int(ts)
 
     dur = int(player.current.get("duration") or 0)
+    if dur <= 0 or dur > 86400 * 30:
+        dur = 0
     if dur > 0:
         seconds = min(seconds, max(0, dur - 1))
     seconds = max(0, seconds)
@@ -1535,6 +1547,8 @@ def _build_nowplaying_embed(player: GuildPlayer, loc: str) -> discord.Embed:
 
     elapsed = player.get_elapsed_seconds()
     dur_sec = int(curr.get("duration") or 0)
+    if dur_sec <= 0 or dur_sec > 86400 * 30:
+        dur_sec = 0
     icon = "⏸️" if is_paused else "▶️"
     if curr.get("is_live"):
         progress_val = f"🔴 **{bot.i18n.get('PANEL_LIVE', loc)}** • `{_format_np_ts(elapsed)}`"
@@ -1994,10 +2008,12 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
     try:
         import importlib
         import core.wavelink_node
+        import core.pot_manager
         import core.resolver
         import core.player
         bot_instance.i18n._load_locales()
         importlib.reload(core.wavelink_node)
+        importlib.reload(core.pot_manager)
         importlib.reload(core.resolver)
         importlib.reload(core.player)
         WavelinkManager = core.wavelink_node.WavelinkManager
@@ -2010,6 +2026,8 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
             bot_instance.wavelink_manager.__class__ = WavelinkManager
             if not hasattr(bot_instance.wavelink_manager, "_reconnect_task"):
                 bot_instance.wavelink_manager._reconnect_task = None
+        if getattr(bot_instance, "pot_manager", None) is not None:
+            bot_instance.pot_manager.__class__ = core.pot_manager.PotTokenManager
         old_resolver = getattr(bot_instance, "resolver", None)
         bot_instance.resolver = UniversalResolver()
         if hasattr(bot_instance, "_setup_resolver_alert"):

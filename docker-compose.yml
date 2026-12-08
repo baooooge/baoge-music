@@ -21,9 +21,22 @@ services:
       - LAVALINK_PASSWORD=${LAVALINK_PASSWORD:-youshallnotpass}
       - AUDIO_BRIDGE_HOST=0.0.0.0
       - AUDIO_BRIDGE_PUBLIC_URL=${AUDIO_BRIDGE_PUBLIC_URL:-http://baoge-music:8765}
+      - POT_ENABLED=${POT_ENABLED:-true}
+      - POT_PROVIDER_URL=${POT_PROVIDER_URL:-http://bgutil-provider:4416}
+      - POT_REFRESH_INTERVAL=${POT_REFRESH_INTERVAL:-14400}
     depends_on:
       lavalink:
         condition: service_healthy
+      bgutil-provider:
+        condition: service_started
+
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: baoge-pot-provider
+    restart: always
+    init: true
+    ports:
+      - "127.0.0.1:4416:4416"
 
   lavalink:
     image: ghcr.io/lavalink-devs/lavalink:4.2

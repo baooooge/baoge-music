@@ -133,6 +133,17 @@ class UniversalResolver:
         except Exception:
             return False
 
+    def _build_youtube_extractor_args(self, youtube_args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Build YouTube + PoToken extractor_args consistently across initial and retry yt-dlp options."""
+        yt_merged = dict(youtube_args or {})
+        if not getattr(self, "pot_enabled", True):
+            yt_merged["fetch_pot"] = ["never"]
+            return {"youtube": yt_merged}
+        return {
+            "youtube": yt_merged,
+            "youtubepot-bgutilhttp": {"base_url": [self.pot_provider_url]},
+        }
+
     def __init__(self):
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
@@ -148,16 +159,18 @@ class UniversalResolver:
         cookie_path = next((p for p in possible_cookie_paths if self._is_valid_cookie_file(p)), None)
         self.cookie_path = cookie_path
 
-        youtube_meta_extractor_args = {
-            "youtube": {
-                "player_client": ["android", "ios", "mweb", "web"]
-            }
-        }
-        youtube_stream_extractor_args = {
-            "youtube": {
-                "player_client": ["android", "ios", "mweb", "web"]
-            }
-        }
+        self.pot_enabled = os.getenv("POT_ENABLED", "true").strip().lower() in ("true", "1", "yes")
+        pot_url = os.getenv("POT_PROVIDER_URL", "http://127.0.0.1:4416").strip().rstrip("/") or "http://127.0.0.1:4416"
+        if not os.path.exists("/.dockerenv") and "://bgutil-provider:" in pot_url:
+            pot_url = pot_url.replace("://bgutil-provider:", "://127.0.0.1:", 1)
+        self.pot_provider_url = pot_url
+
+        youtube_meta_extractor_args = self._build_youtube_extractor_args({
+            "player_client": ["android", "ios", "mweb", "web"]
+        })
+        youtube_stream_extractor_args = self._build_youtube_extractor_args({
+            "player_client": ["android", "ios", "mweb", "web"]
+        })
 
         self.ydl_opts_meta = {
             "format": "bestaudio/ba/best[height<=720]/b",
@@ -547,6 +560,21 @@ class UniversalResolver:
             async with self._flight_lock:
                 self._in_flight_searches.pop(query, None)
 
+    @staticmethod
+    def _parse_iso8601_duration(val: Optional[str]) -> int:
+        if not val or not isinstance(val, str):
+            return 0
+        m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$", val.strip().upper())
+        if not m:
+            return 0
+        hours = int(m.group(1) or 0)
+        minutes = int(m.group(2) or 0)
+        seconds = int(float(m.group(3) or 0))
+        total = hours * 3600 + minutes * 60 + seconds
+        if total <= 0 or total > 86400 * 30:
+            return 0
+        return total
+
     async def _resolve_streetvoice(self, url: str) -> List[Dict[str, Any]]:
         clean_url = url.split("#")[0].split("?")[0]
         if not _url_host_matches(clean_url, ("streetvoice.com",)) or not await self._is_safe_public_url(clean_url):
@@ -609,13 +637,66 @@ class UniversalResolver:
             raw_title = og_title["content"].strip() if (og_title and og_title.get("content")) else "StreetVoice Track"
             cleaned_title = re.sub(r"[\s\-\|]+(StreetVoice|街聲).*$", "", raw_title, flags=re.IGNORECASE).strip()
 
-            return [{
+            duration_sec = 0
+            uploader_name = ""
+            thumb_url = ""
+            try:
+                for script_el in soup.find_all("script", type="application/ld+json"):
+                    raw_ld = (script_el.string or script_el.get_text() or "").strip()
+                    if not raw_ld:
+                        continue
+                    parsed_ld = json.loads(raw_ld)
+                    ld_items = parsed_ld if isinstance(parsed_ld, list) else [parsed_ld]
+                    for ld in ld_items:
+                        if not isinstance(ld, dict):
+                            continue
+                        ld_type = str(ld.get("@type") or "")
+                        if ld_type and ld_type != "MusicRecording" and "duration" not in ld:
+                            continue
+                        if not duration_sec:
+                            duration_sec = self._parse_iso8601_duration(ld.get("duration"))
+                        if not uploader_name:
+                            artist_obj = ld.get("byArtist")
+                            if isinstance(artist_obj, dict):
+                                uploader_name = str(artist_obj.get("name") or "").strip()
+                            elif isinstance(artist_obj, list):
+                                names = [
+                                    str(a.get("name") or "").strip()
+                                    for a in artist_obj
+                                    if isinstance(a, dict) and str(a.get("name") or "").strip()
+                                ]
+                                uploader_name = ", ".join(names)
+                        if not thumb_url:
+                            img_val = ld.get("image")
+                            if isinstance(img_val, str) and img_val.startswith("http"):
+                                thumb_url = img_val.strip()
+                            elif isinstance(img_val, list) and img_val and isinstance(img_val[0], str) and img_val[0].startswith("http"):
+                                thumb_url = img_val[0].strip()
+                            elif isinstance(img_val, dict):
+                                u_val = str(img_val.get("url") or "").strip()
+                                if u_val.startswith("http"):
+                                    thumb_url = u_val
+            except Exception:
+                pass
+
+            if not thumb_url:
+                og_img = soup.find("meta", property="og:image")
+                if og_img and og_img.get("content") and str(og_img["content"]).startswith("http"):
+                    thumb_url = str(og_img["content"]).strip()
+
+            item: Dict[str, Any] = {
                 "title": cleaned_title,
                 "search_query": clean_url,
                 "source_type": "streetvoice",
                 "song_id": song_id,
-                "webpage_url": clean_url
-            }]
+                "webpage_url": clean_url,
+                "duration": duration_sec,
+            }
+            if uploader_name:
+                item["uploader"] = uploader_name
+            if thumb_url:
+                item["thumbnail"] = thumb_url
+            return [item]
 
         return []
 
@@ -2063,7 +2144,9 @@ class UniversalResolver:
                     if custom_playlistend is not None:
                         retry_opts["playlistend"] = custom_playlistend
                     retry_opts["source_address"] = "0.0.0.0"
-                    retry_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios", "mweb", "web"]}}
+                    retry_opts["extractor_args"] = self._build_youtube_extractor_args({
+                        "player_client": ["android", "ios", "mweb", "web"]
+                    })
                     with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
                         return ydl_retry.extract_info(target_query, download=False)
                 except Exception:
@@ -2076,7 +2159,9 @@ class UniversalResolver:
                             retry_opts["playlistend"] = custom_playlistend
                         retry_opts["source_address"] = "0.0.0.0"
                         retry_opts["format"] = "best/ba/b"
-                        retry_opts["extractor_args"] = {"youtube": {"player_client": ["tv_embedded", "tv", "android"]}}
+                        retry_opts["extractor_args"] = self._build_youtube_extractor_args({
+                            "player_client": ["tv_embedded", "tv", "android"]
+                        })
                         with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
                             return ydl_retry.extract_info(target_query, download=False)
                     except Exception:
@@ -2353,6 +2438,7 @@ class UniversalResolver:
                     "logger": YtdlSilentLogger(),
                     "socket_timeout": 6,
                     "source_address": "0.0.0.0",
+                    "extractor_args": self._build_youtube_extractor_args(),
                 }
                 android_strategy = {
                     "format": "bestaudio/best",
@@ -2363,12 +2449,10 @@ class UniversalResolver:
                     "logger": YtdlSilentLogger(),
                     "socket_timeout": 5,
                     "source_address": "0.0.0.0",
-                    "extractor_args": {
-                        "youtube": {
-                            "player_client": ["android"],
-                            "player_skip": ["webpage", "configs", "js"],
-                        }
-                    },
+                    "extractor_args": self._build_youtube_extractor_args({
+                        "player_client": ["android"],
+                        "player_skip": ["webpage", "configs", "js"],
+                    }),
                 }
                 cookie_strategy = None
                 if self.cookie_path and now >= getattr(self, "_cookie_rate_limited_until", 0.0):
@@ -2382,6 +2466,7 @@ class UniversalResolver:
                         "socket_timeout": 6,
                         "source_address": "0.0.0.0",
                         "cookiefile": self.cookie_path,
+                        "extractor_args": self._build_youtube_extractor_args(),
                     }
 
                 if prefer_alt_client:
@@ -2572,7 +2657,9 @@ class UniversalResolver:
                         retry_opts.pop("cookiefile", None)
                         retry_opts["source_address"] = "0.0.0.0"
                         retry_opts["format"] = "best/ba/b"
-                        retry_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios", "mweb", "web"]}}
+                        retry_opts["extractor_args"] = self._build_youtube_extractor_args({
+                            "player_client": ["android", "ios", "mweb", "web"]
+                        })
                         with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
                             if clean_target.startswith("http"):
                                 return ydl_retry.extract_info(clean_target, download=False)
@@ -2586,7 +2673,9 @@ class UniversalResolver:
                             retry_opts.pop("cookiefile", None)
                             retry_opts["source_address"] = "0.0.0.0"
                             retry_opts["format"] = "best/ba/b"
-                            retry_opts["extractor_args"] = {"youtube": {"player_client": ["tv_embedded", "tv", "android"]}}
+                            retry_opts["extractor_args"] = self._build_youtube_extractor_args({
+                                "player_client": ["tv_embedded", "tv", "android"]
+                            })
                             with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
                                 if clean_target.startswith("http"):
                                     return ydl_retry.extract_info(clean_target, download=False)
@@ -2709,7 +2798,9 @@ class UniversalResolver:
                     retry_opts.pop("cookiefile", None)
                     retry_opts["format"] = "best/ba/b"
                     retry_opts["socket_timeout"] = 5
-                    retry_opts["extractor_args"] = {"youtube": {"player_client": ["android"]}}
+                    retry_opts["extractor_args"] = self._build_youtube_extractor_args({
+                        "player_client": ["android"]
+                    })
                     def _extract_retry():
                         with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
                             if clean_target.startswith("http"):

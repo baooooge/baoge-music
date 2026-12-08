@@ -86,6 +86,33 @@ DEFAULT_BEFORE_OPTS = (
     "-fflags nobuffer+fastseek -flush_packets 1"
 )
 
+_MAX_REASONABLE_DURATION_SEC = 86400 * 30  # Reject Lavaplayer Long.MAX_VALUE (9223372036854775807 ms) sentinels
+
+
+def _sanitize_duration_sec(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        sec = int(float(raw))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if sec <= 0 or sec > _MAX_REASONABLE_DURATION_SEC:
+        return 0
+    return sec
+
+
+def _playable_duration_sec(playable: Any, used_bridge: bool = False) -> int:
+    if playable is None or used_bridge or bool(getattr(playable, "is_stream", False)):
+        return 0
+    raw_ms = getattr(playable, "length", 0) or 0
+    try:
+        ms = int(raw_ms)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if ms <= 0 or ms >= _MAX_REASONABLE_DURATION_SEC * 1000:
+        return 0
+    return ms // 1000
+
 class SafeFFmpegPCMAudio(discord.FFmpegPCMAudio):
     def __init__(self, source, *args, **kwargs):
         if "executable" not in kwargs:
@@ -556,7 +583,7 @@ class PlayerControls(discord.ui.View):
             }
             return await interaction.response.send_message(live_msgs.get(loc, "Live stream."), ephemeral=True)
         current_pos = self.player.get_elapsed_seconds()
-        dur = int(self.player.current.get("duration") or 0)
+        dur = _sanitize_duration_sec(self.player.current.get("duration"))
         new_pos = current_pos + 15
         if dur > 0:
             new_pos = min(new_pos, max(0, dur - 1))
@@ -1054,7 +1081,7 @@ class GuildPlayer:
         if self.current.get("is_live"):
             return
         seconds = max(0, int(seconds))
-        dur = int(self.current.get("duration") or 0)
+        dur = _sanitize_duration_sec(self.current.get("duration"))
         if dur > 0:
             seconds = min(seconds, max(0, dur - 1))
         if self.is_lavalink_vc():
@@ -1369,7 +1396,7 @@ class GuildPlayer:
                 tr.title or "",
                 tr.author or "",
                 query=query,
-                duration=int((tr.length or 0) // 1000),
+                duration=_playable_duration_sec(tr),
                 expected_duration=expected_duration,
                 track_name=track_name,
                 artist_name=artist_name,
@@ -1398,7 +1425,7 @@ class GuildPlayer:
         vid_id = getattr(playable, "identifier", None)
         title_val = getattr(playable, "title", None) or fallback_query or "Unknown"
         uploader_val = getattr(playable, "author", None) or "Unknown"
-        dur_sec = int((getattr(playable, "length", 0) or 0) // 1000)
+        dur_sec = _playable_duration_sec(playable)
         thumb_val = getattr(playable, "artwork", None) or ""
         web_val = getattr(playable, "uri", None) or fallback_query
         if not thumb_val and vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)):
@@ -1514,7 +1541,9 @@ class GuildPlayer:
         vid_id = stream_meta.get("id") or fb.get("id")
         title_val = fb.get("title") or stream_meta.get("title") or "Unknown"
         uploader_val = fb.get("uploader") or stream_meta.get("uploader") or "Unknown"
-        dur_sec = int((getattr(playable, "length", 0) or 0) // 1000) or int(stream_meta.get("duration") or fb.get("duration") or 0)
+        dur_sec = _playable_duration_sec(playable, used_bridge=used_bridge) or _sanitize_duration_sec(
+            stream_meta.get("duration") or fb.get("duration")
+        )
         thumb_val = fb.get("thumbnail") or stream_meta.get("thumbnail") or (
             f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg" if vid_id else ""
         )
@@ -1832,7 +1861,7 @@ class GuildPlayer:
                     "id": next_item.get("id") or getattr(playable, "identifier", None),
                     "title": next_item.get("title") or getattr(playable, "title", None) or "Unknown",
                     "uploader": next_item.get("uploader") or getattr(playable, "author", None) or "Unknown",
-                    "duration": int(next_item.get("duration") or 0) or int((getattr(playable, "length", 0) or 0) // 1000),
+                    "duration": _sanitize_duration_sec(next_item.get("duration")) or _playable_duration_sec(playable),
                     "thumbnail": next_item.get("thumbnail") or getattr(playable, "artwork", None) or "",
                     "webpage_url": next_item.get("webpage_url") or yt_url,
                     "start_offset": next_item.get("start_offset") or 0.0,
@@ -1854,7 +1883,9 @@ class GuildPlayer:
                 return None
 
         vid_id = (stream_meta or {}).get("id") or next_item.get("id") or getattr(playable, "identifier", None)
-        dur_sec = int((getattr(playable, "length", 0) or 0) // 1000) or int((stream_meta or {}).get("duration") or next_item.get("duration") or 0)
+        dur_sec = _playable_duration_sec(playable, used_bridge=used_bridge) or _sanitize_duration_sec(
+            (stream_meta or {}).get("duration") or next_item.get("duration")
+        )
         start_off = float(next_item.get("start_offset") or (stream_meta or {}).get("start_offset") or 0.0)
         if start_off <= 0.0 and vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)):
             if str(vid_id) in self.resolver._sponsorblock_cache:
@@ -2455,7 +2486,7 @@ class GuildPlayer:
         if curr.get("is_live"):
             dur_str = i18n.get("PANEL_LIVE", loc)
         else:
-            dur_sec = int(curr.get("duration") or 0)
+            dur_sec = _sanitize_duration_sec(curr.get("duration"))
             if dur_sec >= 3600:
                 dur_str = f"{dur_sec // 3600}:{(dur_sec % 3600) // 60:02d}:{dur_sec % 60:02d}"
             elif dur_sec > 0:

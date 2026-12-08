@@ -41,6 +41,9 @@ lavalink/plugins/
 lavalink/logs/
 lavalink/jre/
 
+pot-provider/bgutil/
+pot-provider/logs/
+
 ffmpeg.exe
 *.exe
 *.dll
