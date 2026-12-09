@@ -1956,6 +1956,24 @@ class GuildPlayer:
         }
         return playable, track_info
 
+    def _spawn_direct_yt_warmup(self, yt_url: str) -> None:
+        clean_url = (yt_url or "").strip()
+        if not clean_url or not ("youtube.com" in clean_url or "youtu.be" in clean_url):
+            return
+        if not hasattr(self.resolver, "get_youtube_direct_stream"):
+            return
+
+        async def _warmup():
+            try:
+                await self.resolver.get_youtube_direct_stream(clean_url)
+            except Exception:
+                pass
+
+        try:
+            asyncio.create_task(_warmup())
+        except Exception:
+            pass
+
     async def fast_resolve_lavalink_query(self, query: str) -> Optional[List[Dict[str, Any]]]:
         if wavelink is None:
             return None
@@ -1992,9 +2010,7 @@ class GuildPlayer:
                     results.append(q_item)
                     is_yt_tr = getattr(tr, "source", "") == "youtube"
                     if idx == 0 and is_yt_tr and preload_first_http:
-                        direct_res = await self._load_youtube_via_lavalink_http(q_item["search_query"], q_item)
-                        if direct_res:
-                            self._store_pre_resolved(self._make_lavalink_cache_key(q_item), direct_res[0], direct_res[1])
+                        self._spawn_direct_yt_warmup(q_item["search_query"])
                     elif idx < 2 and not (yt_blocked and is_yt_tr):
                         self._store_pre_resolved(self._make_lavalink_cache_key(q_item), tr, t_info)
                 return results or None
@@ -2006,9 +2022,7 @@ class GuildPlayer:
             q_item, t_info = self._build_lavalink_entry(tr, fallback_query=q)
             is_yt_tr = getattr(tr, "source", "") == "youtube"
             if is_yt_tr and preload_first_http:
-                direct_res = await self._load_youtube_via_lavalink_http(q_item["search_query"], q_item)
-                if direct_res:
-                    self._store_pre_resolved(self._make_lavalink_cache_key(q_item), direct_res[0], direct_res[1])
+                self._spawn_direct_yt_warmup(q_item["search_query"])
             elif not (yt_blocked and is_yt_tr):
                 self._store_pre_resolved(self._make_lavalink_cache_key(q_item), tr, t_info)
             return [q_item]
@@ -2048,9 +2062,7 @@ class GuildPlayer:
         q_item, t_info = self._build_lavalink_entry(best_cand, fallback_query=q)
         is_yt_cand = getattr(best_cand, "source", "") == "youtube"
         if is_yt_cand and preload_first_http:
-            direct_res = await self._load_youtube_via_lavalink_http(q_item["search_query"], q_item)
-            if direct_res:
-                self._store_pre_resolved(self._make_lavalink_cache_key(q_item), direct_res[0], direct_res[1])
+            self._spawn_direct_yt_warmup(q_item["search_query"])
         elif not (yt_blocked and is_yt_cand):
             self._store_pre_resolved(self._make_lavalink_cache_key(q_item), best_cand, t_info)
         return [q_item]

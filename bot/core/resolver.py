@@ -345,6 +345,8 @@ class UniversalResolver:
         self._pool_lock = threading.Lock()
         self._meta_pool = []
         self._stream_pool = []
+        self._direct_fast_pool = []
+        self._direct_pot_pool = []
 
         self.executor = ThreadPoolExecutor(max_workers=min(32, max(8, (os.cpu_count() or 4) * 4)))
         self._meta_cache = OrderedDict()
@@ -369,6 +371,7 @@ class UniversalResolver:
         self._spotify_token_expiry = 0
         self.alert_callback = None
         self._cookie_rate_limited_until = 0.0
+        self._prefer_pot_direct_until = 0.0
         self._prefer_cookie_direct_until = 0.0
         self._last_bot_alert_time = 0.0
         self._bg_tasks: set = set()
@@ -467,9 +470,16 @@ class UniversalResolver:
 
     def _clear_ydl_pools(self):
         with self._pool_lock:
-            old_pooled = list(self._meta_pool) + list(self._stream_pool)
+            old_pooled = (
+                list(self._meta_pool)
+                + list(self._stream_pool)
+                + list(self._direct_fast_pool)
+                + list(self._direct_pot_pool)
+            )
             self._meta_pool.clear()
             self._stream_pool.clear()
+            self._direct_fast_pool.clear()
+            self._direct_pot_pool.clear()
         for ydl_inst in old_pooled:
             try:
                 ydl_inst.close()
@@ -682,6 +692,34 @@ class UniversalResolver:
             except Exception:
                 pass
 
+    def _acquire_direct_ydl(self, pool_name: str, opts: Dict[str, Any]) -> tuple[Any, bool]:
+        pool = self._direct_fast_pool if pool_name == "fast" else self._direct_pot_pool
+        with self._pool_lock:
+            if pool:
+                return pool.pop(), True
+        inst = yt_dlp.YoutubeDL(opts)
+        params = getattr(inst, "params", None)
+        poolable = (
+            isinstance(params, dict)
+            and hasattr(inst, "close")
+            and not isinstance(params.get("cookiefile"), io.StringIO)
+        )
+        return inst, poolable
+
+    def _release_direct_ydl(self, pool_name: str, ydl_inst: Any, keep_in_pool: bool):
+        pool = self._direct_fast_pool if pool_name == "fast" else self._direct_pot_pool
+        returned = False
+        if keep_in_pool:
+            with self._pool_lock:
+                if len(pool) < 8:
+                    pool.append(ydl_inst)
+                    returned = True
+        if not returned and hasattr(ydl_inst, "close"):
+            try:
+                ydl_inst.close()
+            except Exception:
+                pass
+
     async def get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             connector = aiohttp.TCPConnector(
@@ -704,15 +742,7 @@ class UniversalResolver:
             if not t.done():
                 t.cancel()
         self._bg_tasks.clear()
-        with self._pool_lock:
-            pooled = list(self._meta_pool) + list(self._stream_pool)
-            self._meta_pool.clear()
-            self._stream_pool.clear()
-        for ydl_inst in pooled:
-            try:
-                ydl_inst.close()
-            except Exception:
-                pass
+        self._clear_ydl_pools()
         if self._session and not self._session.closed:
             await self._session.close()
             await asyncio.sleep(0.01)
@@ -2782,9 +2812,32 @@ class UniversalResolver:
                 cap_logger = _YtdlCaptureLogger()
                 run_opts = dict(opts)
                 use_cookie = bool(run_opts.pop("_use_cookie", False))
+                pool_key = run_opts.pop("_pool_key", "")
                 run_opts["logger"] = cap_logger
                 if use_cookie and self._cookie_text:
                     run_opts["cookiefile"] = io.StringIO(self._cookie_text)
+                if pool_key and not use_cookie:
+                    ydl_inst, poolable = self._acquire_direct_ydl(pool_key, run_opts)
+                    old_logger = ydl_inst.params.get("logger") if hasattr(ydl_inst, "params") else None
+                    if hasattr(ydl_inst, "params"):
+                        ydl_inst.params["logger"] = cap_logger
+                    had_error = False
+                    try:
+                        res = ydl_inst.extract_info(clean_target, download=False)
+                        if res and "entries" in res and res["entries"]:
+                            entries = [e for e in res["entries"] if e]
+                            res = entries[0] if entries else None
+                        if res and res.get("url"):
+                            return res, ""
+                        had_error = True
+                        return None, " ".join(cap_logger.errors).lower()
+                    except Exception as ex:
+                        had_error = True
+                        return None, (str(ex) + " " + " ".join(cap_logger.errors)).lower()
+                    finally:
+                        if hasattr(ydl_inst, "params"):
+                            ydl_inst.params["logger"] = old_logger
+                        self._release_direct_ydl(pool_key, ydl_inst, poolable and not had_error)
                 try:
                     with yt_dlp.YoutubeDL(run_opts) as ydl:
                         res = ydl.extract_info(clean_target, download=False)
@@ -2797,7 +2850,7 @@ class UniversalResolver:
                 except Exception as ex:
                     return None, (str(ex) + " " + " ".join(cap_logger.errors)).lower()
 
-            default_strategy = {
+            fast_default_strategy = {
                 "format": "bestaudio[acodec=opus]/bestaudio/best",
                 "noplaylist": True,
                 "skip_download": True,
@@ -2805,11 +2858,33 @@ class UniversalResolver:
                 "no_warnings": True,
                 "socket_timeout": 6,
                 "source_address": "0.0.0.0",
-                "js_runtimes": {"deno": {}, "node": {}},
-                "extractor_args": self._build_youtube_extractor_args(),
+                "youtube_include_dash_manifest": False,
+                "youtube_include_hls_manifest": False,
+                "_pool_key": "fast",
+                "extractor_args": {"youtube": {"fetch_pot": ["never"]}},
             }
             if self.yt_proxy:
-                default_strategy["proxy"] = self.yt_proxy
+                fast_default_strategy["proxy"] = self.yt_proxy
+
+            pot_strategy = None
+            if getattr(self, "pot_enabled", True):
+                pot_strategy = {
+                    "format": "bestaudio[acodec=opus]/bestaudio/best",
+                    "noplaylist": True,
+                    "skip_download": True,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "socket_timeout": 6,
+                    "source_address": "0.0.0.0",
+                    "youtube_include_dash_manifest": False,
+                    "youtube_include_hls_manifest": False,
+                    "js_runtimes": {"deno": {}, "node": {}},
+                    "_pool_key": "pot",
+                    "extractor_args": self._build_youtube_extractor_args(),
+                }
+                if self.yt_proxy:
+                    pot_strategy["proxy"] = self.yt_proxy
+
             android_strategy = {
                 "format": "bestaudio/best",
                 "noplaylist": True,
@@ -2818,6 +2893,8 @@ class UniversalResolver:
                 "no_warnings": True,
                 "socket_timeout": 5,
                 "source_address": "0.0.0.0",
+                "youtube_include_dash_manifest": False,
+                "youtube_include_hls_manifest": False,
                 "extractor_args": self._build_youtube_extractor_args({
                     "player_client": ["android"],
                     "player_skip": ["webpage", "configs", "js"],
@@ -2825,6 +2902,7 @@ class UniversalResolver:
             }
             if self.yt_proxy:
                 android_strategy["proxy"] = self.yt_proxy
+
             cookie_strategy = None
             if self._has_active_cookies(now):
                 cookie_strategy = {
@@ -2835,6 +2913,8 @@ class UniversalResolver:
                     "no_warnings": True,
                     "socket_timeout": 6,
                     "source_address": "0.0.0.0",
+                    "youtube_include_dash_manifest": False,
+                    "youtube_include_hls_manifest": False,
                     "js_runtimes": {"deno": {}, "node": {}},
                     "_use_cookie": True,
                     "extractor_args": self._build_youtube_extractor_args({
@@ -2845,16 +2925,31 @@ class UniversalResolver:
                     cookie_strategy["proxy"] = self.yt_proxy
 
             if prefer_alt_client:
-                strategies = [s for s in (android_strategy, cookie_strategy, default_strategy) if s is not None]
+                strategies = [
+                    s for s in (android_strategy, pot_strategy, cookie_strategy, fast_default_strategy)
+                    if s is not None
+                ]
             elif cookie_strategy is not None and (
                 getattr(self, "yt_cookies_first", False)
                 or now < getattr(self, "_prefer_cookie_direct_until", 0.0)
             ):
-                strategies = [cookie_strategy, default_strategy, android_strategy]
+                strategies = [
+                    s for s in (cookie_strategy, pot_strategy, fast_default_strategy, android_strategy)
+                    if s is not None
+                ]
+            elif pot_strategy is not None and now < getattr(self, "_prefer_pot_direct_until", 0.0):
+                strategies = [
+                    s for s in (pot_strategy, cookie_strategy, fast_default_strategy, android_strategy)
+                    if s is not None
+                ]
             else:
-                strategies = [s for s in (default_strategy, cookie_strategy, android_strategy) if s is not None]
+                strategies = [
+                    s for s in (fast_default_strategy, pot_strategy, cookie_strategy, android_strategy)
+                    if s is not None
+                ]
 
             info = None
+            fast_failed = False
             cookieless_failed = False
             saw_bot_on_cookieless = False
             deadline = time.monotonic() + 20.0
@@ -2863,6 +2958,7 @@ class UniversalResolver:
                 if rem <= 1.0:
                     break
                 used_cookie = bool(strat.get("_use_cookie"))
+                strat_pool_key = strat.get("_pool_key") or ""
                 try:
                     async with self._extract_semaphore:
                         cand, err_msg = await asyncio.wait_for(
@@ -2881,10 +2977,15 @@ class UniversalResolver:
                 if cand is not None:
                     if used_cookie and (cookieless_failed or saw_bot_on_cookieless):
                         self._prefer_cookie_direct_until = time.time() + 1800
+                    elif strat_pool_key == "pot" and fast_failed:
+                        self._prefer_pot_direct_until = time.time() + 1800
                     info = cand
                     break
-                elif not used_cookie:
-                    cookieless_failed = True
+                else:
+                    if strat_pool_key == "fast":
+                        fast_failed = True
+                    if not used_cookie:
+                        cookieless_failed = True
 
             if info is None and saw_bot_on_cookieless:
                 self._emit_bot_alert("YouTube bot/rate-limit triggered during direct stream lookup; check cookies.txt or YT_PROXY.")
