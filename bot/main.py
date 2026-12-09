@@ -683,7 +683,18 @@ class MusicBot(commands.Bot):
             pass
         try:
             app_info = await self.application_info()
-            if app_info and getattr(app_info, "owner", None):
+            if app_info and getattr(app_info, "team", None):
+                team_ids = {
+                    m.id
+                    for m in (getattr(app_info.team, "members", None) or [])
+                    if getattr(m, "role", None) in (discord.TeamMemberRole.admin, discord.TeamMemberRole.developer)
+                }
+                if getattr(app_info.team, "owner_id", None):
+                    team_ids.add(app_info.team.owner_id)
+                if team_ids:
+                    self.owner_ids = team_ids
+                    self.owner_id = None
+            elif app_info and getattr(app_info, "owner", None):
                 self.owner_id = app_info.owner.id
         except Exception:
             pass
