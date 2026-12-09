@@ -24,8 +24,9 @@ License: AGPL-3.0
 BaoGe Music Bot is a self-hosted Discord music bot engineered for stability, multi-platform support, dynamic DSP filtering, and studio audio purity.
 
 ### Key Features
-* Hybrid Audio Architecture (v3.2.0): Runs on Lavalink 4.2+ (DAVE E2EE voice, pure Opus streaming, 15-band instant DSP EQ, 0ms pre-resolved track transitions) paired with an internal HTTP AudioBridge for custom-header/HLS streams (StreetVoice, Bilibili) and automatic standalone FFmpeg fallback.
-* Automated YouTube PoToken Protection: Built-in `bgutil-ytdlp-pot-provider` integration in `start_native.bat` and `docker-compose.yml` for anti-bot mitigation via Lavalink `POST /youtube` hot-refresh and `yt-dlp` plugin support (gracefully degrades if offline).
+* Hybrid Audio Architecture (v3.3.0): Runs on Lavalink 4.2+ (DAVE E2EE voice, pure Opus streaming, 15-band instant DSP EQ, 0ms pre-resolved track transitions, Active-Standby multi-node HA) paired with an internal HTTP AudioBridge (with `YT_PROXY` HTTP/SOCKS5 relay) for custom-header/HLS/proxied streams and automatic standalone FFmpeg fallback.
+* Multi-Instance & Free DJ Controls: Native & Docker multi-bot support (`Bot 2` via `.env.bot2` sharing Lavalink/PoToken), free `/djrole` permission management, and hot-restart state recovery.
+* Automated YouTube PoToken & VPS Defense: Built-in `bgutil-ytdlp-pot-provider` integration in `start_native.bat` and `docker-compose.yml`, bundled Deno JS runtime in Docker for EJS/cookies, and optional `YT_PROXY` routing for datacenter/VPS IPs.
 * Multi-Platform Support: YouTube, YouTube Music, Bilibili, StreetVoice (HLS direct extraction), KKBOX (Widget & API parsing), Spotify (ISRC + scraper), Apple Music, SoundCloud.
 * Audio Purity Filter: Two-tier track matching (`track_name`/`artist_name`/`isrc` + CJK Simplified/Traditional normalization) that excludes live covers and off-duration edits.
 * Smart Autoplay: Automatically transitions into official radio recommendations when the queue ends.
@@ -88,8 +89,9 @@ Under AGPL-3.0 Section 7, all distributions, forks, and deployments must retain 
 BaoGe Music Bot 是一款專為錄音室級高保真音質設計的 Discord 音樂機器人，具備全平台解析、原音純化演算法與動態控制面板。
 
 ### 核心功能
-* 混合高音質引擎 (v3.2.0)：以原生 Lavalink 4.2+（支援 Discord DAVE E2EE 語音、純 Opus 直通串流、15 段即時硬體 DSP EQ、背景預解析秒切）為核心，搭配內部 HTTP `AudioBridge` 支援街聲與 B 站等自訂標頭串流，並保留獨立 FFmpeg 自動備援。
-* 自動化 YouTube PoToken 防風控：`start_native.bat` 與 `docker-compose.yml` 內建 `bgutil-ytdlp-pot-provider` 整合，透過 Lavalink `POST /youtube` 熱更新與 `yt-dlp` 外掛降低機器人驗證風險（離線時自動無感降級）。
+* 混合高音質引擎 (v3.3.0)：以原生 Lavalink 4.2+（支援 Discord DAVE E2EE 語音、純 Opus 直通串流、15 段即時硬體 DSP EQ、背景預解析秒切與 Active-Standby 多節點 HA 備援）為核心，搭配內部 HTTP `AudioBridge`（內建 `YT_PROXY` HTTP/SOCKS5 中繼）支援街聲、B 站與代理串流，並保留獨立 FFmpeg 自動備援。
+* 雙機分流與免費 DJ 控制：原生與 Docker 雙機器人分流架構（透過 `.env.bot2` 共享 Lavalink / PoToken 與狀態回復），免費開放 `/djrole` 權限控管與熱重啟無縫接續。
+* 自動化 YouTube PoToken 與 VPS 防風控：`start_native.bat` 與 `docker-compose.yml` 內建 `bgutil-ytdlp-pot-provider`，Docker 內建 Deno JS Runtime（支援 EJS 與 Cookies），並提供 `YT_PROXY` 讓 VPS 可僅針對 YouTube 走乾淨代理出口。
 * 全平台音訊支援：原生支援 YouTube、YouTube Music、Bilibili、StreetVoice（街聲 HLS 直鏈）、KKBOX、Spotify（ISRC + 結構化匹配）、Apple Music 與 SoundCloud。
 * 智慧曲目純化與繁簡同義匹配：結合 `track_name` / `artist_name` / `isrc` 結構化評分與繁簡中文正規化，排除非官方翻唱與版本誤差。
 * 智慧電台續播：播放清單播畢後，自動銜接官方廣播推薦曲目，音樂不中斷。
@@ -152,8 +154,9 @@ BaoGe Music Bot 是一款專為錄音室級高保真音質設計的 Discord 音�
 BaoGe Music Bot 是一款专为录音室级高保真音质设计的 Discord 音乐机器人，具备全平台解析、原音纯化算法与动态控制面板。
 
 ### 核心功能
-* 混合高音质引擎 (v3.2.0)：以原生 Lavalink 4.2+（支持 Discord DAVE E2EE 语音、纯 Opus 直通串流、15 段即时硬件 DSP EQ）为核心，搭配内部 HTTP `AudioBridge` 支持街声与 B 站等自定义请求头串流，并保留独立 FFmpeg 自动备用。
-* 自动化 YouTube PoToken 防风控：`start_native.bat` 与 `docker-compose.yml` 内置 `bgutil-ytdlp-pot-provider` 集成，通过 Lavalink `POST /youtube` 热更新与 `yt-dlp` 插件降低机器人验证风险（离线时自动无感降级）。
+* 混合高音质引擎 (v3.3.0)：以原生 Lavalink 4.2+（支持 Discord DAVE E2EE 语音、纯 Opus 直通串流、15 段即时硬件 DSP EQ 与 Active-Standby 多节点 HA 容灾）为核心，搭配内部 HTTP `AudioBridge`（内置 `YT_PROXY` HTTP/SOCKS5 中继）支持街声、B 站与代理串流，并保留独立 FFmpeg 自动备用。
+* 双机分流与免费 DJ 控制：原生与 Docker 双机器人分流架构（通过 `.env.bot2` 共享 Lavalink / PoToken 与热重启状态恢复），免费开放 `/djrole` 权限管控。
+* 自动化 YouTube PoToken 与 VPS 防风控：`start_native.bat` 与 `docker-compose.yml` 内置 `bgutil-ytdlp-pot-provider`，Docker 内置 Deno JS Runtime（支持 EJS 与 Cookies），并提供 `YT_PROXY` 让 VPS 可仅针对 YouTube 走干净代理出口。
 * 全平台音频支持：原生解析 YouTube、YouTube Music、Bilibili、StreetVoice（街声 HLS 直链）、KKBOX（Widget 穿透）、Spotify、Apple Music 与 SoundCloud。
 * 原音纯化过滤器：自动过滤现场演唱（Live）、非官方翻唱（Cover）与杂音，确保输出高音质母带。
 * 智能电台续播：播放列表播毕后，自动衔接官方广播推荐曲目，音乐不中断。
@@ -216,8 +219,9 @@ BaoGe Music Bot 是一款专为录音室级高保真音质设计的 Discord 音�
 BaoGe Music Bot は、スタジオ品質の高音質再生、マルチプラットフォーム解析、および直感的な操作パネルを備えた Discord 音楽ボットです。
 
 ### 主な功能
-* ハイブリッド高音質エンジン (v3.2.0): Lavalink 4.2+（DAVE E2EE 音声、Opus ストリーミング、15 バンド DSP EQ）と内部 HTTP `AudioBridge`（StreetVoice / Bilibili 用）および自動 FFmpeg フォールバックで構成。
-* 自動 YouTube PoToken 保護: `start_native.bat` と `docker-compose.yml` に `bgutil-ytdlp-pot-provider` を統合し、Lavalink `POST /youtube` ホット更新と `yt-dlp` プラグインでボット対策を実施（オフライン時は自動で安全にフォールバック）。
+* ハイブリッド高音質エンジン (v3.3.0): Lavalink 4.2+（DAVE E2EE 音声、Opus ストリーミング、15 バンド DSP EQ、Active-Standby マルチノード HA）と内部 HTTP `AudioBridge`（`YT_PROXY` HTTP/SOCKS5 リレー内蔵）および自動 FFmpeg フォールバックで構成。
+* マルチインスタンス & 無料 DJ 管理: `.env.bot2` による 2 号機運用（Lavalink / PoToken 共有・ホットリスタート復元対応）と無料の `/djrole` 権限管理を搭載。
+* 自動 YouTube PoToken & VPS 対策: `start_native.bat` と `docker-compose.yml` に `bgutil-ytdlp-pot-provider` を統合し、Docker に Deno JS ランタイムを同梱。`YT_PROXY` による YouTube 専用プロキシ設定にも対応。
 * マルチプラットフォーム対応: YouTube、YouTube Music、Bilibili、StreetVoice（HLS 直リンク抽出）、KKBOX（Widget 解析）、Spotify、Apple Music、SoundCloud。
 * ピュアオーディオフィルター: ライブ録音（Live）や非公式カバー（Cover）を自動除外し、スタジオマスター音源を再生。
 * 自動連続再生: キュー終了時に公式ラジオミックスから推薦曲を自動再生。

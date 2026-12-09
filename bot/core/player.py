@@ -1,5 +1,6 @@
 import os
 import sys
+import contextlib
 import logging
 import asyncio
 import random
@@ -79,6 +80,41 @@ EQ_LABELS = {
     }
 }
 
+FILTER_LABELS = {
+    "zh_TW": {
+        "off": "關閉",
+        "nightcore": "Nightcore (加速升調)",
+        "8d": "8D 環繞音效",
+        "vaporwave": "Vaporwave (慢速降調)",
+        "karaoke": "KTV 消人聲",
+        "lowpass": "柔和低通濾波"
+    },
+    "zh_CN": {
+        "off": "关闭",
+        "nightcore": "Nightcore (加速升调)",
+        "8d": "8D 环绕音效",
+        "vaporwave": "Vaporwave (慢速降调)",
+        "karaoke": "KTV 消人声",
+        "lowpass": "柔和低通滤波"
+    },
+    "en_US": {
+        "off": "Off",
+        "nightcore": "Nightcore",
+        "8d": "8D Audio",
+        "vaporwave": "Vaporwave",
+        "karaoke": "Karaoke",
+        "lowpass": "Soft Low-Pass"
+    },
+    "ja_JP": {
+        "off": "オフ",
+        "nightcore": "ナイトコア",
+        "8d": "8D 立体音響",
+        "vaporwave": "ヴェイパーウェイヴ",
+        "karaoke": "カラオケ",
+        "lowpass": "ローパスフィルタ"
+    }
+}
+
 DEFAULT_BEFORE_OPTS = (
     "-loglevel fatal -nostats -reconnect 1 -reconnect_streamed 1 "
     "-reconnect_on_network_error 1 -reconnect_on_http_error 4xx,5xx "
@@ -101,6 +137,13 @@ def _sanitize_duration_sec(raw: Any) -> int:
     return sec
 
 
+def _format_ts(seconds: int) -> str:
+    sec = max(0, int(seconds))
+    if sec >= 3600:
+        return f"{sec // 3600}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
 def _playable_duration_sec(playable: Any, used_bridge: bool = False) -> int:
     if playable is None or used_bridge or bool(getattr(playable, "is_stream", False)):
         return 0
@@ -112,6 +155,39 @@ def _playable_duration_sec(playable: Any, used_bridge: bool = False) -> int:
     if ms <= 0 or ms >= _MAX_REASONABLE_DURATION_SEC * 1000:
         return 0
     return ms // 1000
+
+
+def _has_dj_permission(bot: Any, guild: Any, user: Any, voice_channel: Any = None) -> tuple[bool, Optional[int]]:
+    if guild is None or bot is None or not hasattr(bot, "get_guild_settings"):
+        return True, None
+    settings = bot.get_guild_settings(guild.id)
+    try:
+        dj_role_id = int(settings.get("dj_role_id") or 0)
+    except (TypeError, ValueError):
+        dj_role_id = 0
+    if dj_role_id <= 0:
+        return True, None
+
+    owner_id = getattr(bot, "owner_id", None)
+    owner_ids = getattr(bot, "owner_ids", None)
+    if owner_id is not None and getattr(user, "id", None) == owner_id:
+        return True, dj_role_id
+    if owner_ids and getattr(user, "id", None) in owner_ids:
+        return True, dj_role_id
+
+    perms = getattr(user, "guild_permissions", None)
+    if perms and (getattr(perms, "administrator", False) or getattr(perms, "manage_guild", False)):
+        return True, dj_role_id
+
+    if voice_channel is not None:
+        listeners = [m for m in getattr(voice_channel, "members", ()) if not getattr(m, "bot", False)]
+        if len(listeners) <= 1:
+            return True, dj_role_id
+
+    roles = getattr(user, "roles", ()) or ()
+    if any(getattr(r, "id", None) == dj_role_id for r in roles):
+        return True, dj_role_id
+    return False, dj_role_id
 
 class SafeFFmpegPCMAudio(discord.FFmpegPCMAudio):
     def __init__(self, source, *args, **kwargs):
@@ -198,6 +274,28 @@ class SkipToModal(discord.ui.Modal):
             loc = self.player.bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
         else:
             loc = self.modal_locale or self.player.locale
+
+        vc = self.player.voice_client
+        vc_ch = getattr(vc, "channel", None) if vc else None
+        listeners = [m for m in getattr(vc_ch, "members", ()) if not getattr(m, "bot", False)] if vc_ch else []
+        if vc_ch is not None:
+            if listeners and (not interaction.user.voice or interaction.user.voice.channel != vc_ch):
+                msgs = {
+                    "zh_TW": "你必須與機器人在同一個語音頻道中才能跳轉曲目。",
+                    "zh_CN": "你必须与机器人在同一个语音频道中才能跳转曲目。",
+                    "en_US": "You must be in the same voice channel as the bot.",
+                    "ja_JP": "ボットと同じボイスチャンネルにいる必要があります。"
+                }
+                return await interaction.response.send_message(msgs.get(loc, "You must be in the bot's voice channel."), ephemeral=True)
+            dj_vc = None if (not listeners and not self.player.auto_disconnect) else vc_ch
+            dj_ok, dj_role_id = _has_dj_permission(self.player.bot, interaction.guild, interaction.user, dj_vc)
+            if not dj_ok and dj_role_id:
+                return await interaction.response.send_message(
+                    self.player.bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>"),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+
         try:
             target_index = int(self.index_input.value)
         except ValueError:
@@ -209,20 +307,43 @@ class SkipToModal(discord.ui.Modal):
             }
             return await interaction.response.send_message(msgs.get(loc, "Invalid number!"), ephemeral=True)
 
+        err_msg = None
         async with self.player.lock:
-            if target_index < 1 or target_index > len(self.player.queue):
+            q_len = len(self.player.queue)
+            if target_index < 1 or target_index > q_len:
                 msgs = {
-                    "zh_TW": f"無效序號，目前隊列共有 1 到 {len(self.player.queue)} 首。",
-                    "zh_CN": f"无效序号，当前队列共有 1 到 {len(self.player.queue)} 首。",
-                    "en_US": f"Invalid number. Queue range is 1 to {len(self.player.queue)}.",
-                    "ja_JP": f"無効な番号です。1 〜 {len(self.player.queue)} の範囲で入力してください。"
+                    "zh_TW": f"無效序號，目前隊列共有 1 到 {q_len} 首。",
+                    "zh_CN": f"无效序号，当前队列共有 1 到 {q_len} 首。",
+                    "en_US": f"Invalid number. Queue range is 1 to {q_len}.",
+                    "ja_JP": f"無効な番号です。1 〜 {q_len} の範囲で入力してください。"
                 }
-                return await interaction.response.send_message(msgs.get(loc, "Invalid range."), ephemeral=True)
+                err_msg = msgs.get(loc, "Invalid range.")
+            else:
+                if len(listeners) > 1:
+                    is_owner = getattr(self.player.bot, "owner_id", None) == interaction.user.id or interaction.user.id in (getattr(self.player.bot, "owner_ids", None) or ())
+                    perms = getattr(interaction.user, "guild_permissions", None)
+                    is_admin = bool(perms and (perms.administrator or perms.manage_guild))
+                    settings = self.player.bot.get_guild_settings(interaction.guild_id) if hasattr(self.player.bot, "get_guild_settings") else {}
+                    dj_id = int(settings.get("dj_role_id") or 0)
+                    is_dj = bool(dj_id > 0 and any(r.id == dj_id for r in (getattr(interaction.user, "roles", ()) or ())))
+                    is_requester = (self.player.queue[target_index - 1].get("requester_id") == interaction.user.id)
+                    if not (is_admin or is_owner or is_dj or is_requester):
+                        msgs = {
+                            "zh_TW": "多人聽歌時，只有管理員、DJ 身分組或目標歌曲點播者才能跳轉。",
+                            "zh_CN": "多人听歌时，只有管理员、DJ 身份组或目标歌曲点播者才能跳转。",
+                            "en_US": "Only an admin, DJ role member, or track requester can jump tracks while others are listening.",
+                            "ja_JP": "複数人で聴いている時は、管理者・DJ・リクエスト者のみジャンプできます。"
+                        }
+                        err_msg = msgs.get(loc, "Permission denied.")
+                if not err_msg:
+                    del self.player.queue[:target_index - 1]
+                    if self.player.loop_mode == "single":
+                        self.player.loop_mode = "off"
+                    self.player.stop_current()
 
-            del self.player.queue[:target_index - 1]
-            if self.player.loop_mode == "single":
-                self.player.loop_mode = "off"
-            self.player.stop_current()
+        if err_msg:
+            return await interaction.response.send_message(err_msg, ephemeral=True)
+
         self.player.ensure_audio_task()
         msgs = {
             "zh_TW": f"已跳至第 {target_index} 首歌曲。",
@@ -262,7 +383,10 @@ class EQSelect(discord.ui.Select):
             return
 
         if selected != "flat" and hasattr(self.player.bot, "entitlement_manager"):
-            is_patron = await self.player.bot.entitlement_manager.can_use_equalizer(interaction.user.id)
+            is_patron = await self.player.bot.entitlement_manager.can_use_equalizer(
+                interaction.user.id,
+                interaction.guild_id,
+            )
             if not is_patron:
                 patreon_url = os.getenv("PATREON_URL", "https://patreon.bybaoge.com/")
                 embed = discord.Embed(
@@ -399,6 +523,25 @@ class PlayerControls(discord.ui.View):
                 msg = i18n.get("RATE_LIMITED", loc, time=f"{remaining:.1f}")
                 await interaction.response.send_message(msg, ephemeral=True)
                 return False
+
+        clicked_id = (interaction.data or {}).get("custom_id") if isinstance(interaction.data, dict) else None
+        read_only_ids = (
+            getattr(self.queue_btn, "custom_id", None),
+            getattr(self.lyrics_btn, "custom_id", None),
+        )
+        if clicked_id not in read_only_ids:
+            vc_ch = self.player.voice_client.channel if self.player.voice_client else None
+            listeners_for_dj = [m for m in getattr(vc_ch, "members", ()) if not getattr(m, "bot", False)] if vc_ch else []
+            dj_vc = None if (not listeners_for_dj and not self.player.auto_disconnect) else vc_ch
+            dj_ok, dj_role_id = _has_dj_permission(self.player.bot, interaction.guild, interaction.user, dj_vc)
+            if not dj_ok and dj_role_id:
+                msg = self.player.bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>")
+                await interaction.response.send_message(
+                    msg,
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return False
         return True
 
     @discord.ui.button(emoji="⏮️", style=discord.ButtonStyle.secondary, row=0)
@@ -422,14 +565,18 @@ class PlayerControls(discord.ui.View):
                 await interaction.response.defer(ephemeral=False)
             except (discord.NotFound, discord.HTTPException):
                 return
-            await self.player.resume_async()
+            ok = await self.player.resume_async()
+            if not ok:
+                return await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
             await self._safe_send(interaction, f"{interaction.user.mention} {i18n.get('CMD_RESUMED', loc)}", ephemeral=False)
         elif self.player.vc_is_playing():
             try:
                 await interaction.response.defer(ephemeral=False)
             except (discord.NotFound, discord.HTTPException):
                 return
-            await self.player.pause_async()
+            ok = await self.player.pause_async()
+            if not ok:
+                return await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
             await self._safe_send(interaction, f"{interaction.user.mention} {i18n.get('CMD_PAUSED', loc)}", ephemeral=False)
         else:
             await interaction.response.send_message(i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
@@ -467,6 +614,10 @@ class PlayerControls(discord.ui.View):
         loc = self._resolve_loc(interaction)
         paginator = QueuePaginator(self.player.queue, self.player.current, locale=loc)
         await interaction.response.send_message(embed=paginator.make_embed(), view=paginator, ephemeral=True)
+        try:
+            paginator.message = await interaction.original_response()
+        except Exception:
+            pass
 
     @discord.ui.button(label="歌詞", style=discord.ButtonStyle.secondary, row=1)
     async def lyrics_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -520,16 +671,20 @@ class PlayerControls(discord.ui.View):
     @discord.ui.button(label="打亂", style=discord.ButtonStyle.secondary, row=1)
     async def shuffle_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         loc = self._resolve_loc(interaction)
+        enough = True
         async with self.player.lock:
             if len(self.player.queue) < 2:
-                msgs = {
-                    "zh_TW": "佇列歌曲不足以打亂。",
-                    "zh_CN": "队列歌曲不足以打乱。",
-                    "en_US": "Not enough tracks to shuffle.",
-                    "ja_JP": "シャッフルできる曲が足りません。"
-                }
-                return await interaction.response.send_message(msgs.get(loc, "Not enough tracks."), ephemeral=True)
-            random.shuffle(self.player.queue)
+                enough = False
+            else:
+                random.shuffle(self.player.queue)
+        if not enough:
+            msgs = {
+                "zh_TW": "佇列歌曲不足以打亂。",
+                "zh_CN": "队列歌曲不足以打乱。",
+                "en_US": "Not enough tracks to shuffle.",
+                "ja_JP": "シャッフルできる曲が足りません。"
+            }
+            return await interaction.response.send_message(msgs.get(loc, "Not enough tracks."), ephemeral=True)
         msgs = {
             "zh_TW": "已隨機打亂佇列順序。",
             "zh_CN": "已随机打乱队列顺序。",
@@ -549,24 +704,28 @@ class PlayerControls(discord.ui.View):
         i18n = self.player.bot.i18n
         if not self.player.voice_client or not self.player.current:
             return await interaction.response.send_message(i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
-        if self.player.current.get("is_live"):
+        if self.player.current.get("is_live") or getattr(self.player, "_current_used_bridge", False) or (self.player.is_lavalink_vc() and not getattr(getattr(self.player.voice_client, "current", None), "is_seekable", True)):
             live_msgs = {
-                "zh_TW": "直播串流不支援進度跳轉。",
-                "zh_CN": "直播流不支持进度跳转。",
-                "en_US": "Live streams cannot be seeked.",
-                "ja_JP": "ライブ配信はシークできません。"
+                "zh_TW": "目前串流不支援進度跳轉。",
+                "zh_CN": "当前流不支持进度跳转。",
+                "en_US": "This stream cannot be seeked.",
+                "ja_JP": "このストリームはシークできません。"
             }
             return await interaction.response.send_message(live_msgs.get(loc, "Live stream."), ephemeral=True)
         current_pos = self.player.get_elapsed_seconds()
         new_pos = max(0, current_pos - 15)
-        self.player._pending_seek_pos = new_pos
-        self.player._pending_seek_at = time.time()
-        await interaction.response.send_message(
-            f"{interaction.user.mention} {i18n.get('CMD_SEEKED', loc, timestamp=f'{new_pos // 60:02d}:{new_pos % 60:02d}')}",
+        try:
+            await interaction.response.defer(ephemeral=False)
+        except (discord.NotFound, discord.HTTPException):
+            return
+        ok = await self.player.seek(new_pos)
+        if not ok:
+            return await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
+        await self._safe_send(
+            interaction,
+            f"{interaction.user.mention} {i18n.get('CMD_SEEKED', loc, timestamp=_format_ts(new_pos))}",
             ephemeral=False,
-            allowed_mentions=discord.AllowedMentions.none(),
         )
-        asyncio.create_task(self.player.seek(new_pos))
 
     @discord.ui.button(label="+15s", style=discord.ButtonStyle.secondary, row=2)
     async def fast_forward_15(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -574,12 +733,12 @@ class PlayerControls(discord.ui.View):
         i18n = self.player.bot.i18n
         if not self.player.voice_client or not self.player.current:
             return await interaction.response.send_message(i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
-        if self.player.current.get("is_live"):
+        if self.player.current.get("is_live") or getattr(self.player, "_current_used_bridge", False) or (self.player.is_lavalink_vc() and not getattr(getattr(self.player.voice_client, "current", None), "is_seekable", True)):
             live_msgs = {
-                "zh_TW": "直播串流不支援進度跳轉。",
-                "zh_CN": "直播流不支持进度跳转。",
-                "en_US": "Live streams cannot be seeked.",
-                "ja_JP": "ライブ配信はシークできません。"
+                "zh_TW": "目前串流不支援進度跳轉。",
+                "zh_CN": "当前流不支持进度跳转。",
+                "en_US": "This stream cannot be seeked.",
+                "ja_JP": "このストリームはシークできません。"
             }
             return await interaction.response.send_message(live_msgs.get(loc, "Live stream."), ephemeral=True)
         current_pos = self.player.get_elapsed_seconds()
@@ -587,14 +746,18 @@ class PlayerControls(discord.ui.View):
         new_pos = current_pos + 15
         if dur > 0:
             new_pos = min(new_pos, max(0, dur - 1))
-        self.player._pending_seek_pos = new_pos
-        self.player._pending_seek_at = time.time()
-        await interaction.response.send_message(
-            f"{interaction.user.mention} {i18n.get('CMD_SEEKED', loc, timestamp=f'{new_pos // 60:02d}:{new_pos % 60:02d}')}",
+        try:
+            await interaction.response.defer(ephemeral=False)
+        except (discord.NotFound, discord.HTTPException):
+            return
+        ok = await self.player.seek(new_pos)
+        if not ok:
+            return await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
+        await self._safe_send(
+            interaction,
+            f"{interaction.user.mention} {i18n.get('CMD_SEEKED', loc, timestamp=_format_ts(new_pos))}",
             ephemeral=False,
-            allowed_mentions=discord.AllowedMentions.none(),
         )
-        asyncio.create_task(self.player.seek(new_pos))
 
     @discord.ui.button(label="循環", style=discord.ButtonStyle.secondary, row=2)
     async def loop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -619,6 +782,8 @@ class PlayerControls(discord.ui.View):
     @discord.ui.button(label="自動續播", style=discord.ButtonStyle.secondary, row=2)
     async def autoplay_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.player.autoplay = not self.player.autoplay
+        if self.player.autoplay:
+            self.player.reset_autoplay_breaker()
         if hasattr(self.player.bot, "update_guild_setting"):
             self.player.bot.update_guild_setting(self.player.guild_id, autoplay=self.player.autoplay)
         loc = self._resolve_loc(interaction)
@@ -637,6 +802,10 @@ class PlayerControls(discord.ui.View):
     @discord.ui.button(label="音量 -10%", style=discord.ButtonStyle.secondary, row=3)
     async def voldown_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         loc = self._resolve_loc(interaction)
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except (discord.NotFound, discord.HTTPException):
+            return
         new_vol = max(0.1, round(self.player.volume - 0.1, 2))
         await self.player.set_volume(new_vol)
         msgs = {
@@ -651,6 +820,10 @@ class PlayerControls(discord.ui.View):
     @discord.ui.button(label="音量 +10%", style=discord.ButtonStyle.secondary, row=3)
     async def volup_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         loc = self._resolve_loc(interaction)
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except (discord.NotFound, discord.HTTPException):
+            return
         new_vol = min(2.0, round(self.player.volume + 0.1, 2))
         await self.player.set_volume(new_vol)
         msgs = {
@@ -665,6 +838,10 @@ class PlayerControls(discord.ui.View):
     @discord.ui.button(label="100%", style=discord.ButtonStyle.secondary, row=3)
     async def volreset_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         loc = self._resolve_loc(interaction)
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except (discord.NotFound, discord.HTTPException):
+            return
         await self.player.set_volume(1.0)
         msgs = {
             "zh_TW": "音量已重設為 100%",
@@ -805,6 +982,7 @@ class GuildPlayer:
         self.loop_mode = "off"
         self.volume = max(0.01, min(2.0, float(saved.get("volume", 1.0))))
         self.current_eq = "flat"
+        self.current_filter = "off"
         self.track_start_time = 0.0
         self.pause_time = 0.0
         self.is_restarting_stream = False
@@ -812,23 +990,75 @@ class GuildPlayer:
         self.auto_disconnect = True
         self.mode_247_enabled_by: Optional[int] = None
         self.eq_enabled_by: Optional[int] = None
+        self.filter_enabled_by: Optional[int] = None
         self.skip_votes: Set[int] = set()
         self.last_panel_update = 0.0
         self._panel_lock = asyncio.Lock()
         self._seek_lock = asyncio.Lock()
+        self._filter_lock = asyncio.Lock()
+        self._vc_status_lock = asyncio.Lock()
+        self._vc_status_gen: int = 0
         self._pre_resolved_cache: Dict[str, tuple[float, Any, Dict[str, Any]]] = {}
         self._consecutive_lavalink_failures: int = 0
+        self._autoplay_paused: bool = False
+        self._track_stuck_pending_stop: bool = False
         self._last_track_failed: bool = False
         self._track_ended_with_error: bool = False
         self._active_playable_id: Optional[str] = None
         self._pending_seek_pos: Optional[int] = None
         self._pending_seek_at: float = 0.0
         self._disconnected_since: float = 0.0
+        self._resumed_active_track: bool = False
+        self._current_used_bridge: bool = False
+        self._last_vc_status_key: Optional[tuple[int, str]] = None
+        self._vc_status_forbidden_until: Dict[int, float] = {}
         try:
             self.loop = asyncio.get_running_loop()
         except RuntimeError:
             self.loop = asyncio.get_event_loop()
         self.audio_task = self.loop.create_task(self.audio_loop())
+
+    def reset_autoplay_breaker(self) -> None:
+        self._autoplay_paused = False
+        self._consecutive_lavalink_failures = 0
+
+    def _target_lavalink_node(self):
+        vc = self.voice_client
+        if vc is not None and self.is_lavalink_vc(vc) and self.vc_is_connected(vc):
+            node = getattr(vc, "node", None)
+            if node is not None and (wavelink is None or getattr(node, "status", None) is wavelink.NodeStatus.CONNECTED):
+                return node
+        wl_mgr = getattr(self.bot, "wavelink_manager", None)
+        if wl_mgr and hasattr(wl_mgr, "get_best_node"):
+            return wl_mgr.get_best_node()
+        return None
+
+    def _build_lavalink_filters(self, base_filters=None):
+        if wavelink is None:
+            return None
+        filters = base_filters if base_filters is not None else wavelink.Filters()
+        bands = LAVALINK_EQ_PRESETS.get(self.current_eq, [])
+        if bands:
+            filters.equalizer.set(bands=bands)
+        else:
+            filters.equalizer.reset()
+
+        filters.timescale.reset()
+        filters.rotation.reset()
+        filters.karaoke.reset()
+        filters.low_pass.reset()
+        flt = getattr(self, "current_filter", "off")
+        if flt == "nightcore":
+            filters.timescale.set(speed=1.18, pitch=1.18, rate=1.0)
+        elif flt == "vaporwave":
+            filters.timescale.set(speed=0.85, pitch=0.85, rate=1.0)
+        elif flt == "8d":
+            filters.rotation.set(rotation_hz=0.2)
+        elif flt == "karaoke":
+            filters.karaoke.set(level=1.0, mono_level=1.0, filter_band=220.0, filter_width=100.0)
+        elif flt == "lowpass":
+            filters.low_pass.set(smoothing=20.0)
+        return filters
 
     def _append_history(self, item: Dict[str, Any]):
         self.history.append(item)
@@ -948,35 +1178,155 @@ class GuildPlayer:
         vc = self.voice_client
         if not self.is_lavalink_vc(vc) or not self.vc_is_connected(vc):
             return
-        filters = vc.filters
-        bands = LAVALINK_EQ_PRESETS.get(eq_name, [])
-        if bands:
-            filters.equalizer.set(bands=bands)
-        else:
-            filters.equalizer.reset()
-        await vc.set_filters(filters)
+        lock = getattr(self, "_filter_lock", None)
+        async with (lock if lock is not None else contextlib.nullcontext()):
+            try:
+                filters = vc.filters
+                bands = LAVALINK_EQ_PRESETS.get(eq_name, [])
+                if bands:
+                    filters.equalizer.set(bands=bands)
+                else:
+                    filters.equalizer.reset()
+                await vc.set_filters(filters)
+            except Exception as ex:
+                logging.getLogger("discord.player").warning("apply_lavalink_eq(%s) failed: %s", eq_name, ex)
+
+    async def apply_lavalink_filter(self, filter_name: str):
+        vc = self.voice_client
+        if not self.is_lavalink_vc(vc) or not self.vc_is_connected(vc):
+            return
+        lock = getattr(self, "_filter_lock", None)
+        async with (lock if lock is not None else contextlib.nullcontext()):
+            try:
+                filters = vc.filters
+                filters.timescale.reset()
+                filters.rotation.reset()
+                filters.karaoke.reset()
+                filters.low_pass.reset()
+                if filter_name == "nightcore":
+                    filters.timescale.set(speed=1.18, pitch=1.18, rate=1.0)
+                elif filter_name == "vaporwave":
+                    filters.timescale.set(speed=0.85, pitch=0.85, rate=1.0)
+                elif filter_name == "8d":
+                    filters.rotation.set(rotation_hz=0.2)
+                elif filter_name == "karaoke":
+                    filters.karaoke.set(level=1.0, mono_level=1.0, filter_band=220.0, filter_width=100.0)
+                elif filter_name == "lowpass":
+                    filters.low_pass.set(smoothing=20.0)
+                await vc.set_filters(filters)
+            except Exception as ex:
+                logging.getLogger("discord.player").warning("apply_lavalink_filter(%s) failed: %s", filter_name, ex)
+
+    async def set_filter(self, filter_name: str):
+        if filter_name not in FILTER_LABELS["zh_TW"]:
+            return
+        self.current_filter = filter_name
+        if self.is_lavalink_vc():
+            if self.vc_is_connected():
+                await self.apply_lavalink_filter(filter_name)
+            await self.update_panel_inplace(force=True)
+
+    @staticmethod
+    def _format_voice_status(icon: str, title: Any) -> str:
+        clean = str(title or "").strip()
+        if not clean:
+            return ""
+        short = (clean[:59] + "…") if len(clean) > 60 else clean
+        return f"{icon} {short} • Powered by BaoGe Music"
+
+    async def update_voice_channel_status(self, text: Optional[str] = None, channel: Any = None) -> None:
+        ch = channel or (self.voice_client.channel if self.voice_client else None)
+        ch_id = getattr(ch, "id", None)
+        if not ch_id or not hasattr(self.bot, "http"):
+            return
+        ch_type = getattr(ch, "type", None)
+        if ch_type is not None and ch_type != discord.ChannelType.voice:
+            return
+        clean_text = str(text or "").strip()[:120]
+
+        has_gen = hasattr(self, "_vc_status_gen")
+        my_gen = 0
+        if has_gen:
+            self._vc_status_gen += 1
+            my_gen = self._vc_status_gen
+
+        lock = getattr(self, "_vc_status_lock", None)
+        async with (lock if lock is not None else contextlib.nullcontext()):
+            if has_gen and clean_text and my_gen != self._vc_status_gen:
+                return
+            if self._vc_status_forbidden_until.get(ch_id, 0.0) > time.monotonic():
+                return
+
+            guild = getattr(ch, "guild", None)
+            me = getattr(guild, "me", None) if guild else None
+            if me is not None and hasattr(ch, "permissions_for"):
+                perms = ch.permissions_for(me)
+                if hasattr(perms, "set_voice_channel_status") and not getattr(perms, "set_voice_channel_status"):
+                    self._vc_status_forbidden_until[ch_id] = time.monotonic() + 300.0
+                    return
+
+            if self._last_vc_status_key == (ch_id, clean_text):
+                return
+
+            try:
+                route = discord.http.Route("PUT", "/channels/{channel_id}/voice-status", channel_id=ch_id)
+                await asyncio.wait_for(self.bot.http.request(route, json={"status": clean_text}), timeout=4.0)
+                self._last_vc_status_key = (ch_id, clean_text)
+            except discord.Forbidden:
+                self._vc_status_forbidden_until[ch_id] = time.monotonic() + 3600.0
+            except discord.HTTPException as e:
+                status = getattr(e, "status", None)
+                if status in (400, 403, 404):
+                    self._vc_status_forbidden_until[ch_id] = time.monotonic() + 3600.0
+                elif status == 429:
+                    retry_after = float(getattr(e, "retry_after", 30.0) or 30.0)
+                    self._vc_status_forbidden_until[ch_id] = time.monotonic() + max(5.0, retry_after)
+            except Exception:
+                pass
 
     async def pause_async(self) -> bool:
         if self.is_lavalink_vc() and self.vc_is_playing():
-            await self.voice_client.pause(True)
+            try:
+                await self.voice_client.pause(True)
+            except Exception as ex:
+                logging.getLogger("discord.player").warning("Lavalink pause failed: %s", ex)
+                return False
             self.pause_time = time.time()
+            if self.current:
+                status_text = self._format_voice_status("⏸️", self.current.get("title"))
+                if status_text:
+                    asyncio.create_task(self.update_voice_channel_status(status_text))
             return True
         return self.pause()
 
     async def resume_async(self) -> bool:
         if self.is_lavalink_vc() and self.vc_is_paused():
-            await self.voice_client.pause(False)
+            try:
+                await self.voice_client.pause(False)
+            except Exception as ex:
+                logging.getLogger("discord.player").warning("Lavalink resume failed: %s", ex)
+                return False
             if self.pause_time > 0.0:
                 self.track_start_time += time.time() - self.pause_time
                 self.pause_time = 0.0
+            if self.current:
+                status_text = self._format_voice_status("🎵", self.current.get("title"))
+                if status_text:
+                    asyncio.create_task(self.update_voice_channel_status(status_text))
             return True
         return self.resume()
 
     async def disconnect_voice(self):
         vc = self.voice_client
+        ch = getattr(vc, "channel", None) if vc else None
         self.voice_client = None
         if not vc:
             return
+        if ch is not None and not getattr(self.bot, "_hot_restart_requested", False):
+            try:
+                await asyncio.wait_for(self.update_voice_channel_status("", channel=ch), timeout=2.0)
+            except Exception:
+                pass
         try:
             if self.is_lavalink_vc(vc):
                 try:
@@ -995,10 +1345,16 @@ class GuildPlayer:
         except Exception:
             pass
 
-    @staticmethod
-    async def _safe_vc_stop(vc):
+    async def _safe_vc_stop(self, vc):
         try:
             await vc.stop()
+        except Exception:
+            self.play_next_event.set()
+
+    @staticmethod
+    async def _safe_vc_pause_call(vc, paused: bool):
+        try:
+            await vc.pause(paused)
         except Exception:
             pass
 
@@ -1021,40 +1377,54 @@ class GuildPlayer:
         self.play_next_event.set()
 
     def handle_lavalink_track_exception(self, payload):
+        payload_id = getattr(getattr(payload, "track", None), "identifier", None)
+        active_id = getattr(self, "_active_playable_id", None)
+        if active_id and payload_id and str(payload_id) != str(active_id):
+            return
         exc = getattr(payload, "exception", None)
         self._last_track_failed = True
         self._last_track_exception_msg = str(exc or "")
         logging.getLogger("discord.player").error("Lavalink track exception in guild %s: %s", self.guild_id, exc)
 
     def handle_lavalink_track_stuck(self, payload):
+        payload_id = getattr(getattr(payload, "track", None), "identifier", None)
+        active_id = getattr(self, "_active_playable_id", None)
+        if active_id and payload_id and str(payload_id) != str(active_id):
+            return
         threshold = getattr(payload, "threshold", 0)
         logging.getLogger("discord.player").warning("Lavalink track stuck (%sms) in guild %s", threshold, self.guild_id)
         self._track_ended_with_error = True
-        vc = self.voice_client
-        if vc and self.is_lavalink_vc(vc):
-            asyncio.create_task(self._safe_vc_stop(vc))
+        self._track_stuck_pending_stop = True
         self.stop_ticker()
         self.play_next_event.set()
 
     def pause(self) -> bool:
         if self.vc_is_playing():
             if self.is_lavalink_vc():
-                asyncio.create_task(self.voice_client.pause(True))
+                asyncio.create_task(self._safe_vc_pause_call(self.voice_client, True))
             else:
                 self.voice_client.pause()
             self.pause_time = time.time()
+            if self.current:
+                status_text = self._format_voice_status("⏸️", self.current.get("title"))
+                if status_text:
+                    asyncio.create_task(self.update_voice_channel_status(status_text))
             return True
         return False
 
     def resume(self) -> bool:
         if self.vc_is_paused():
             if self.is_lavalink_vc():
-                asyncio.create_task(self.voice_client.pause(False))
+                asyncio.create_task(self._safe_vc_pause_call(self.voice_client, False))
             else:
                 self.voice_client.resume()
             if self.pause_time > 0.0:
                 self.track_start_time += time.time() - self.pause_time
                 self.pause_time = 0.0
+            if self.current:
+                status_text = self._format_voice_status("🎵", self.current.get("title"))
+                if status_text:
+                    asyncio.create_task(self.update_voice_channel_status(status_text))
             return True
         return False
 
@@ -1075,30 +1445,37 @@ class GuildPlayer:
                 except Exception:
                     pass
 
-    async def seek(self, seconds: int):
+    async def seek(self, seconds: int) -> bool:
         if not self.voice_client or not self.current:
-            return
-        if self.current.get("is_live"):
-            return
+            return False
+        if self.current.get("is_live") or getattr(self, "_current_used_bridge", False):
+            return False
+        if self.is_lavalink_vc() and not getattr(getattr(self.voice_client, "current", None), "is_seekable", True):
+            return False
         seconds = max(0, int(seconds))
         dur = _sanitize_duration_sec(self.current.get("duration"))
         if dur > 0:
             seconds = min(seconds, max(0, dur - 1))
         if self.is_lavalink_vc():
             if not self.vc_is_connected():
-                return
-            try:
-                self._pending_seek_pos = seconds
-                self._pending_seek_at = time.time()
-                await self.voice_client.seek(seconds * 1000)
-                self.track_start_time = time.time() - seconds
-                await self.update_panel_inplace(force=True)
-            except Exception as ex:
-                self._pending_seek_pos = None
-                logging.getLogger("discord.player").error("Lavalink seek failed: %s", ex)
-            return
+                return False
+            async with self._seek_lock:
+                try:
+                    self._pending_seek_pos = seconds
+                    self._pending_seek_at = time.time()
+                    await self.voice_client.seek(seconds * 1000)
+                    now_ts = time.time()
+                    self.track_start_time = now_ts - seconds
+                    if self.pause_time > 0.0:
+                        self.pause_time = now_ts
+                    await self.update_panel_inplace(force=True)
+                    return True
+                except Exception as ex:
+                    self._pending_seek_pos = None
+                    logging.getLogger("discord.player").error("Lavalink seek failed: %s", ex)
+                    return False
         if not self.current.get("stream_url"):
-            return
+            return False
 
         async with self._seek_lock:
             self.stream_token += 1
@@ -1115,7 +1492,7 @@ class GuildPlayer:
 
                 play_target = self.current["stream_url"]
                 if not play_target or not isinstance(play_target, str) or not play_target.strip():
-                    return
+                    return False
 
                 before_opts = None
                 if not self.current.get("is_live", False) and hasattr(self.resolver, "get_cached_track_path"):
@@ -1146,11 +1523,14 @@ class GuildPlayer:
                     self.pause_time = 0.0
                     self.voice_client.play(audio_source, after=self._make_after_callback(curr_token))
                     await asyncio.sleep(0.3)
+                    ok_seek = True
                 except Exception:
                     self.play_next_event.set()
+                    ok_seek = False
             finally:
                 self.is_restarting_stream = False
         await self.update_panel_inplace(force=True)
+        return ok_seek
 
     async def set_eq(self, eq_name: str):
         if eq_name not in EQ_PRESETS:
@@ -1265,7 +1645,7 @@ class GuildPlayer:
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             else:
-                await interaction.response.send_message(text)
+                await interaction.response.send_message(text, allowed_mentions=discord.AllowedMentions.none())
 
     async def process_skip(self, interaction: discord.Interaction):
         if hasattr(self.bot, "get_guild_locale"):
@@ -1298,17 +1678,19 @@ class GuildPlayer:
         user_perms = getattr(user, "guild_permissions", None)
         is_admin = bool(user_perms and (user_perms.manage_guild or user_perms.administrator))
         is_requester = bool(self.current_meta and user.id == self.current_meta.get("requester_id"))
+        dj_ok, dj_role_id = _has_dj_permission(self.bot, interaction.guild, user, self.voice_client.channel)
+        is_dj = bool(dj_role_id and dj_ok)
 
-        if is_owner or is_admin or is_requester:
+        if is_owner or is_admin or is_requester or is_dj:
             self.skip_votes.clear()
             if self.loop_mode == "single":
                 self.loop_mode = "off"
             self.stop_current()
             roles = {
-                "zh_TW": "管理員" if (is_owner or is_admin) else "點播者",
-                "zh_CN": "管理员" if (is_owner or is_admin) else "点播者",
-                "en_US": "Admin" if (is_owner or is_admin) else "Requester",
-                "ja_JP": "管理者" if (is_owner or is_admin) else "リクエスト者"
+                "zh_TW": "管理員" if (is_owner or is_admin) else ("DJ" if is_dj else "點播者"),
+                "zh_CN": "管理员" if (is_owner or is_admin) else ("DJ" if is_dj else "点播者"),
+                "en_US": "Admin" if (is_owner or is_admin) else ("DJ" if is_dj else "Requester"),
+                "ja_JP": "管理者" if (is_owner or is_admin) else ("DJ" if is_dj else "リクエスト者")
             }
             r_str = roles.get(loc, "Admin")
             msgs = {
@@ -1433,7 +1815,9 @@ class GuildPlayer:
         is_live = bool(getattr(playable, "is_stream", False))
         cached_offset = 0.0
         if vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)):
-            cached_offset = float(self.resolver._sponsorblock_cache.get(str(vid_id), 0.0))
+            sb_off = self.resolver.get_cached_sponsorblock_offset(str(vid_id))
+            if sb_off is not None:
+                cached_offset = sb_off
 
         queue_item = {
             "id": vid_id if (vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id))) else None,
@@ -1485,6 +1869,9 @@ class GuildPlayer:
         if not stream_meta or not stream_meta.get("stream_url"):
             return None
 
+        yt_proxy = getattr(self.resolver, "yt_proxy", "") or ""
+        effective_prefer_bridge = bool(prefer_bridge or yt_proxy)
+
         async def _try_load_stream(s_meta: Optional[Dict[str, Any]], use_bridge_only: bool):
             if not s_meta or not s_meta.get("stream_url"):
                 return None, False, ""
@@ -1494,7 +1881,7 @@ class GuildPlayer:
 
             if not use_bridge_only and ".m3u8" not in s_url.lower():
                 try:
-                    found = await wavelink.Playable.search(s_url)
+                    found = await wavelink.Playable.search(s_url, node=self._target_lavalink_node())
                     cands = self._extract_lavalink_candidates(found)
                     loaded_playable = cands[0] if cands else None
                 except Exception:
@@ -1511,8 +1898,9 @@ class GuildPlayer:
                             track_id=s_meta.get("id") or fb_pre.get("id"),
                             is_live=bool(s_meta.get("is_live", False)),
                             source_prefix="yt",
+                            proxy_url=yt_proxy or None,
                         )
-                        found = await wavelink.Playable.search(bridge_url)
+                        found = await wavelink.Playable.search(bridge_url, node=self._target_lavalink_node())
                         cands = self._extract_lavalink_candidates(found)
                         loaded_playable = cands[0] if cands else None
                         if loaded_playable is not None:
@@ -1521,13 +1909,13 @@ class GuildPlayer:
                         loaded_playable = None
             return loaded_playable, loaded_bridge, s_url
 
-        playable, used_bridge, stream_url = await _try_load_stream(stream_meta, prefer_bridge)
+        playable, used_bridge, stream_url = await _try_load_stream(stream_meta, effective_prefer_bridge)
         if playable is None:
             alt_meta = await self.resolver.get_youtube_direct_stream(
                 yt_url, force_refresh=True, prefer_alt_client=True
             )
             if alt_meta and alt_meta.get("stream_url"):
-                alt_playable, alt_bridge, alt_url = await _try_load_stream(alt_meta, prefer_bridge)
+                alt_playable, alt_bridge, alt_url = await _try_load_stream(alt_meta, effective_prefer_bridge)
                 if alt_playable is not None:
                     stream_meta = alt_meta
                     playable = alt_playable
@@ -1550,7 +1938,9 @@ class GuildPlayer:
         web_val = fb.get("webpage_url") or stream_meta.get("webpage_url") or yt_url
         start_off = float(fb.get("start_offset") or 0.0)
         if start_off <= 0.0 and vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)):
-            start_off = float(self.resolver._sponsorblock_cache.get(str(vid_id), 0.0))
+            sb_off = self.resolver.get_cached_sponsorblock_offset(str(vid_id))
+            if sb_off is not None:
+                start_off = sb_off
 
         track_info = {
             "id": vid_id,
@@ -1584,7 +1974,7 @@ class GuildPlayer:
             if not any(d in q.lower() for d in ("youtube.com", "youtu.be", "soundcloud.com")):
                 return None
             try:
-                found = await wavelink.Playable.search(q)
+                found = await wavelink.Playable.search(q, node=self._target_lavalink_node())
             except Exception:
                 return None
 
@@ -1624,9 +2014,10 @@ class GuildPlayer:
             return [q_item]
 
         clean_q = self.resolver.clean_for_search(q) or q
+        target_node = self._target_lavalink_node()
         ytm_res, yt_res = await asyncio.gather(
-            wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTubeMusic),
-            wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTube),
+            wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTubeMusic, node=target_node),
+            wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTube, node=target_node),
             return_exceptions=True,
         )
 
@@ -1643,6 +2034,7 @@ class GuildPlayer:
                 retry_found = await wavelink.Playable.search(
                     f"{clean_q} official audio",
                     source=wavelink.TrackSource.YouTubeMusic,
+                    node=target_node,
                 )
                 retry_cands = self._extract_lavalink_candidates(retry_found)
                 cand, sc = self._rank_lavalink_candidates(retry_cands, q, 0, "", "", is_ytm=True)
@@ -1711,9 +2103,10 @@ class GuildPlayer:
                 if self._is_lavalink_yt_playback_blocked():
                     return None
 
+        target_node = self._target_lavalink_node()
         if is_url and any(d in sq for d in ("youtube.com", "youtu.be", "soundcloud.com")):
             try:
-                found = await wavelink.Playable.search(sq)
+                found = await wavelink.Playable.search(sq, node=target_node)
                 cands = self._extract_lavalink_candidates(found)
                 playable = cands[0] if cands else None
             except Exception:
@@ -1723,8 +2116,8 @@ class GuildPlayer:
             raw_q = f"{track_name} {artist_name}".strip() if track_name else sq
             clean_q = self.resolver.clean_for_search(raw_q) or raw_q
             isrc_res, ytm_res = await asyncio.gather(
-                wavelink.Playable.search(isrc, source=wavelink.TrackSource.YouTubeMusic),
-                wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTubeMusic) if clean_q else asyncio.sleep(0, result=[]),
+                wavelink.Playable.search(isrc, source=wavelink.TrackSource.YouTubeMusic, node=target_node),
+                wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTubeMusic, node=target_node) if clean_q else asyncio.sleep(0, result=[]),
                 return_exceptions=True,
             )
             isrc_cands = self._extract_lavalink_candidates(isrc_res)
@@ -1747,7 +2140,7 @@ class GuildPlayer:
                 yt_threshold = 1800 if track_name else 800
                 if (best_cand is None or best_score < yt_threshold) and clean_q:
                     try:
-                        yt_found = await wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTube)
+                        yt_found = await wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTube, node=target_node)
                         yt_cands = self._extract_lavalink_candidates(yt_found)
                         cand, sc = self._rank_lavalink_candidates(yt_cands, sq, exp_dur, track_name, artist_name, is_ytm=False)
                         if cand is not None and sc > best_score:
@@ -1760,6 +2153,7 @@ class GuildPlayer:
                         retry_found = await wavelink.Playable.search(
                             f"{clean_q} official audio",
                             source=wavelink.TrackSource.YouTubeMusic,
+                            node=target_node,
                         )
                         retry_cands = self._extract_lavalink_candidates(retry_found)
                         cand, sc = self._rank_lavalink_candidates(retry_cands, sq, exp_dur, track_name, artist_name, is_ytm=True)
@@ -1777,8 +2171,8 @@ class GuildPlayer:
             best_score = -999999
 
             ytm_res, yt_res = await asyncio.gather(
-                wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTubeMusic),
-                wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTube),
+                wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTubeMusic, node=target_node),
+                wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTube, node=target_node),
                 return_exceptions=True,
             )
             for is_ytm_pool, res_pool in ((True, ytm_res), (False, yt_res)):
@@ -1792,6 +2186,7 @@ class GuildPlayer:
                     retry_found = await wavelink.Playable.search(
                         f"{clean_q} official audio",
                         source=wavelink.TrackSource.YouTubeMusic,
+                        node=target_node,
                     )
                     retry_cands = self._extract_lavalink_candidates(retry_found)
                     cand, sc = self._rank_lavalink_candidates(retry_cands, sq, exp_dur, track_name, artist_name, is_ytm=True)
@@ -1825,7 +2220,7 @@ class GuildPlayer:
                 )
                 if not needs_bridge:
                     try:
-                        found = await wavelink.Playable.search(raw_stream_url)
+                        found = await wavelink.Playable.search(raw_stream_url, node=target_node)
                         cands = self._extract_lavalink_candidates(found)
                         playable = cands[0] if cands else None
                     except Exception:
@@ -1843,7 +2238,7 @@ class GuildPlayer:
                                 is_live=bool(stream_meta.get("is_live", False)),
                                 source_prefix=src_prefix,
                             )
-                            found = await wavelink.Playable.search(bridge_url)
+                            found = await wavelink.Playable.search(bridge_url, node=target_node)
                             cands = self._extract_lavalink_candidates(found)
                             playable = cands[0] if cands else None
                             if playable is not None:
@@ -1888,8 +2283,9 @@ class GuildPlayer:
         )
         start_off = float(next_item.get("start_offset") or (stream_meta or {}).get("start_offset") or 0.0)
         if start_off <= 0.0 and vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)):
-            if str(vid_id) in self.resolver._sponsorblock_cache:
-                start_off = float(self.resolver._sponsorblock_cache[str(vid_id)])
+            sb_off = self.resolver.get_cached_sponsorblock_offset(str(vid_id))
+            if sb_off is not None:
+                start_off = sb_off
             elif store_cache:
                 start_off = await self.resolver._fetch_sponsorblock_offset(str(vid_id))
 
@@ -1917,6 +2313,7 @@ class GuildPlayer:
             "stream_url": stream_val,
             "is_live": bool(getattr(playable, "is_stream", False)) if not used_bridge else bool((stream_meta or {}).get("is_live", False)),
             "start_offset": start_off,
+            "_used_bridge": used_bridge,
         }
         if store_cache and not used_bridge:
             self._store_pre_resolved(cache_key, playable, track_info)
@@ -1964,6 +2361,45 @@ class GuildPlayer:
         except Exception:
             pass
 
+    async def _reap_empty_guild(self, guild_obj) -> None:
+        await self.clear_panel_buttons()
+        await self.disconnect_voice()
+        if self.current_text_channel:
+            msgs = {
+                "zh_TW": "語音頻道內無人收聽，已自動離開。",
+                "zh_CN": "语音频道内无人收听，已自动离开。",
+                "en_US": "Voice channel empty. Disconnected.",
+                "ja_JP": "ボイスチャンネルに誰もいないため自動退出しました。"
+            }
+            try:
+                await self.current_text_channel.send(msgs.get(self.locale, "Disconnected."))
+            except Exception:
+                pass
+        self.destroy()
+        if hasattr(self.bot, "players") and self.bot.players.get(self.guild_id) is self:
+            self.bot.players.pop(self.guild_id, None)
+
+    async def _wait_lavalink_track_finish(self) -> None:
+        """Wait until the active Lavalink track finishes or the watchdog detects an idle end."""
+        stopped_ticks = 0
+        while not self.play_next_event.is_set() and not self.bot.is_closed():
+            try:
+                await asyncio.wait_for(self.play_next_event.wait(), timeout=5.0)
+                break
+            except (asyncio.TimeoutError, TimeoutError):
+                if not self.vc_is_connected():
+                    break
+                if not self.vc_is_playing() and not self.vc_is_paused() and not self.is_restarting_stream:
+                    stopped_ticks += 1
+                    if stopped_ticks >= 2:
+                        logging.getLogger("discord.player").warning(
+                            "Lavalink watchdog recovered stalled track_end in guild %s",
+                            self.guild_id,
+                        )
+                        break
+                else:
+                    stopped_ticks = 0
+
     async def audio_loop(self):
         if hasattr(self.bot, "wait_until_ready"):
             try:
@@ -1977,6 +2413,15 @@ class GuildPlayer:
             try:
                 self.play_next_event.clear()
                 self.skip_votes.clear()
+
+                if getattr(self, "_resumed_active_track", False) and self.current and self.is_lavalink_vc() and self.vc_is_connected():
+                    self._resumed_active_track = False
+                    self.start_ticker()
+                    if self.queue:
+                        asyncio.create_task(self._pre_resolve_lavalink_next(self.queue[0]))
+                    await self._wait_lavalink_track_finish()
+                    self._active_playable_id = None
+                    continue
 
                 if self.voice_client is not None and not self.vc_is_connected():
                     if self._disconnected_since == 0.0:
@@ -1993,45 +2438,37 @@ class GuildPlayer:
                 else:
                     self._disconnected_since = 0.0
 
-                if self.auto_disconnect and not hasattr(self.bot, "voice_reaper") and self.vc_is_connected() and getattr(self.voice_client, "channel", None):
-                    listeners = [m for m in self.voice_client.channel.members if not m.bot]
-                    if not listeners:
-                        idle_counter += 1
-                        if idle_counter >= 30:
-                            await self.clear_panel_buttons()
-                            await self.disconnect_voice()
-                            if self.current_text_channel:
-                                msgs = {
-                                    "zh_TW": "語音頻道內無人收聽，已自動離開。",
-                                    "zh_CN": "语音频道内无人收听，已自动离开。",
-                                    "en_US": "Voice channel empty. Disconnected.",
-                                    "ja_JP": "ボイスチャンネルに誰もいないため自動退出しました。"
-                                }
-                                try:
-                                    await self.current_text_channel.send(msgs.get(self.locale, "Disconnected."))
-                                except Exception:
-                                    pass
-                            self.destroy()
-                            if self.bot.players.get(self.guild_id) is self:
-                                self.bot.players.pop(self.guild_id, None)
-                            break
+                if self.auto_disconnect and self.vc_is_connected() and getattr(self.voice_client, "channel", None):
+                    if hasattr(self.bot, "voice_reaper"):
+                        reaper = self.bot.voice_reaper
+                        if reaper.is_channel_empty(self.voice_client.channel):
+                            guild_obj = self.bot.get_guild(self.guild_id) or getattr(self.voice_client.channel, "guild", None)
+                            if guild_obj is not None:
+                                reaper.schedule_reap(guild_obj, lambda g: self._reap_empty_guild(g))
                     else:
-                        idle_counter = 0
+                        listeners = [m for m in self.voice_client.channel.members if not m.bot]
+                        if not listeners:
+                            idle_counter += 1
+                            if idle_counter >= 30:
+                                await self._reap_empty_guild(self.bot.get_guild(self.guild_id))
+                                break
+                        else:
+                            idle_counter = 0
 
                 seed_info = None
                 async with self.lock:
-                    if self.loop_mode == "off" and not self.queue and self.autoplay:
+                    if self.loop_mode == "off" and not self.queue and self.autoplay and not getattr(self, "_autoplay_paused", False):
                         if getattr(self, "_consecutive_lavalink_failures", 0) >= 3:
                             logging.getLogger("discord.player").warning(
                                 "Paused Autoplay in guild %s after %s consecutive Lavalink load failures.",
                                 self.guild_id,
                                 self._consecutive_lavalink_failures,
                             )
-                            self._consecutive_lavalink_failures = 0
+                            self._autoplay_paused = True
                         else:
                             seed_info = self.current or self.current_meta or self.last_played_meta or (self.history[-1] if self.history else None)
 
-                if seed_info and not self.queue and self.loop_mode == "off":
+                if seed_info and not self.queue and self.loop_mode == "off" and not getattr(self, "_autoplay_paused", False):
                     hist_ids = [str(h.get("id")) for h in self.history if h.get("id")]
                     rec = await self.resolver.get_autoplay_recommendation(seed_info, hist_ids)
                     if rec:
@@ -2044,8 +2481,10 @@ class GuildPlayer:
                         }
                         rec["requester_name"] = ap_names.get(self.locale, "Autoplay")
                         async with self.lock:
-                            if not self.queue and self.autoplay and self.loop_mode == "off":
+                            if not self.queue and self.autoplay and self.loop_mode == "off" and not getattr(self, "_autoplay_paused", False):
                                 self.queue.append(rec)
+                    else:
+                        self._autoplay_paused = True
 
                 next_item = None
                 async with self.lock:
@@ -2056,6 +2495,7 @@ class GuildPlayer:
                         from_prev = bool(next_item.pop("_from_previous", False))
                         if next_item.get("requester_id") != getattr(getattr(self.bot, "user", None), "id", None):
                             self._consecutive_lavalink_failures = 0
+                            self._autoplay_paused = False
                         if self.current_meta and self.loop_mode != "single" and not next_item.get("_is_resumed_segment") and not from_prev:
                             hist_copy = dict(self.current_meta)
                             if self.current:
@@ -2073,12 +2513,30 @@ class GuildPlayer:
                         next_item = self._clean_loop_copy(self.current_meta)
 
                     if not next_item:
+                        if self.current_meta and self.loop_mode != "single" and not self.current_meta.get("_is_resumed_segment") and not self.current_meta.get("_from_previous"):
+                            hist_copy = dict(self.current_meta)
+                            if self.current:
+                                for k in ("id", "title", "uploader", "duration", "thumbnail", "webpage_url"):
+                                    if self.current.get(k) and (k not in hist_copy or hist_copy.get(k) in (None, "", "Unknown")):
+                                        hist_copy[k] = self.current[k]
+                                cur_web = self.current.get("webpage_url") or ""
+                                if ("youtube.com" in cur_web or "youtu.be" in cur_web) and not str(hist_copy.get("search_query", "")).startswith("http"):
+                                    hist_copy["search_query"] = cur_web
+                            self._append_history(self._clean_loop_copy(hist_copy))
                         self.current = None
                         self.current_meta = None
                         self._active_playable_id = None
                         self.queue_event.clear()
 
                 if not next_item:
+                    if getattr(self, "_track_stuck_pending_stop", False):
+                        self._track_stuck_pending_stop = False
+                        if self.voice_client and self.is_lavalink_vc(self.voice_client):
+                            await self._safe_vc_stop(self.voice_client)
+                    if self.panel_message:
+                        await self.clear_panel_buttons()
+                    if not getattr(self.bot, "_hot_restart_requested", False) and self.vc_is_connected():
+                        asyncio.create_task(self.update_voice_channel_status(""))
                     if self.auto_disconnect and self.vc_is_connected():
                         disconnected_idle_counter = 0
                         idle_playback_counter += 1
@@ -2145,6 +2603,7 @@ class GuildPlayer:
                     self.current = track_stream
                     self.current_meta = next_item
                     self.last_played_meta = next_item
+                    self._current_used_bridge = bool(track_stream.get("_used_bridge", False))
 
                     if next_item.get("title") and (track_stream.get("title") in ["Unknown", "StreetVoice Song", "StreetVoice Track"] or re.match(r"^\d+-\d+-\d+$", str(track_stream.get("title", "")))):
                         self.current["title"] = next_item["title"]
@@ -2167,18 +2626,24 @@ class GuildPlayer:
                     self._pending_seek_pos = None
                     self._pending_seek_at = 0.0
                     start_off = float(self.current.get("start_offset") or next_item.get("start_offset") or 0.0)
+                    start_paused = bool(next_item.pop("_start_paused", False))
                     self.track_start_time = time.time() - start_off
-                    self.pause_time = 0.0
+                    self.pause_time = time.time() if start_paused else 0.0
                     self._active_playable_id = getattr(playable, "identifier", None)
+                    if getattr(self, "_track_stuck_pending_stop", False):
+                        self._track_stuck_pending_stop = False
+                        await self._safe_vc_stop(self.voice_client)
+                    play_filters = None
+                    if self.current_eq != "flat" or getattr(self, "current_filter", "off") != "off":
+                        play_filters = self._build_lavalink_filters(getattr(self.voice_client, "filters", None))
                     try:
                         await self.voice_client.play(
                             playable,
                             start=max(0, int(start_off * 1000)),
                             volume=int(round(self.volume * 100)),
-                            paused=False,
+                            paused=start_paused,
+                            filters=play_filters,
                         )
-                        if self.current_eq != "flat":
-                            await self.apply_lavalink_eq(self.current_eq)
                     except Exception as ex:
                         logging.getLogger("discord.player").error("Lavalink play failed: %s", ex, exc_info=True)
                         self._consecutive_lavalink_failures = getattr(self, "_consecutive_lavalink_failures", 0) + 1
@@ -2190,32 +2655,19 @@ class GuildPlayer:
 
                     vid_id = self.current.get("id")
                     self._record_play_stat(next_item)
-                    if start_off <= 0.0 and vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)) and str(vid_id) not in self.resolver._sponsorblock_cache:
+                    if start_off <= 0.0 and vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)) and self.resolver.get_cached_sponsorblock_offset(str(vid_id)) is None:
                         asyncio.create_task(self._apply_background_sponsorblock(str(vid_id), curr_token))
 
                     if not (next_item.get("_lavalink_http_fallback") and self.panel_message):
                         asyncio.create_task(self.post_new_panel())
+                    status_icon = "⏸️" if start_paused else "🎵"
+                    status_text = self._format_voice_status(status_icon, self.current.get("title"))
+                    if status_text:
+                        asyncio.create_task(self.update_voice_channel_status(status_text))
                     self.start_ticker()
                     if self.queue:
                         asyncio.create_task(self._pre_resolve_lavalink_next(self.queue[0]))
-                    stopped_ticks = 0
-                    while not self.play_next_event.is_set() and not self.bot.is_closed():
-                        try:
-                            await asyncio.wait_for(self.play_next_event.wait(), timeout=5.0)
-                            break
-                        except (asyncio.TimeoutError, TimeoutError):
-                            if not self.vc_is_connected():
-                                break
-                            if not self.vc_is_playing() and not self.vc_is_paused() and not self.is_restarting_stream:
-                                stopped_ticks += 1
-                                if stopped_ticks >= 2:
-                                    logging.getLogger("discord.player").warning(
-                                        "Lavalink watchdog recovered stalled track_end in guild %s",
-                                        self.guild_id,
-                                    )
-                                    break
-                            else:
-                                stopped_ticks = 0
+                    await self._wait_lavalink_track_finish()
                     self._active_playable_id = None
 
                     if (
@@ -2377,6 +2829,7 @@ class GuildPlayer:
 
                     self.track_start_time = time.time() - start_off
                     self.pause_time = 0.0
+                    self._current_used_bridge = True
                     self.stream_token += 1
                     curr_token = self.stream_token
                     try:
@@ -2393,16 +2846,22 @@ class GuildPlayer:
                         continue
                     self._record_play_stat(next_item)
                     await self.post_new_panel()
+                    status_text = self._format_voice_status("🎵", self.current.get("title"))
+                    if status_text:
+                        asyncio.create_task(self.update_voice_channel_status(status_text))
                     self.start_ticker()
                     if self.queue:
                         asyncio.create_task(self._preload_upcoming_track(self.queue[0]))
                     await self.play_next_event.wait()
+                    curr = self.current
+                    if not curr:
+                        continue
                     elapsed = self.get_elapsed_seconds()
-                    exp_dur = self.current.get("duration", 0)
+                    exp_dur = curr.get("duration", 0)
                     if (
                         not self.is_manual_interruption
                         and not self.is_restarting_stream
-                        and not self.current.get("is_live", False)
+                        and not curr.get("is_live", False)
                         and exp_dur > 20
                         and elapsed >= 3.0
                         and elapsed < (exp_dur - 8)
@@ -2497,13 +2956,20 @@ class GuildPlayer:
         loop_labels = {"off": i18n.get("MODE_OFF", loc), "single": i18n.get("MODE_SINGLE", loc), "queue": i18n.get("MODE_QUEUE", loc)}
         eq_map = EQ_LABELS.get(loc, EQ_LABELS["zh_TW"])
         eq_label = eq_map.get(self.current_eq, eq_map["flat"])
+        flt_name = getattr(self, "current_filter", "off")
+        if flt_name and flt_name != "off":
+            flt_map = FILTER_LABELS.get(loc, FILTER_LABELS["zh_TW"])
+            flt_label = flt_map.get(flt_name, flt_name)
+            eq_display = f"{eq_label} • {flt_label}" if self.current_eq != "flat" else flt_label
+        else:
+            eq_display = eq_label
 
         embed.add_field(name=i18n.get("PANEL_UPLOADER", loc), value=curr.get("uploader", "Unknown"), inline=True)
         embed.add_field(name=i18n.get("PANEL_DURATION", loc), value=dur_str, inline=True)
         embed.add_field(name=i18n.get("PANEL_QUEUE", loc), value=f"{len(self.queue)}", inline=True)
         embed.add_field(name=i18n.get("PANEL_LOOP", loc), value=loop_labels.get(self.loop_mode, "Off"), inline=True)
         embed.add_field(name=i18n.get("PANEL_VOLUME", loc), value=f"{int(self.volume * 100)}%", inline=True)
-        embed.add_field(name=i18n.get("PANEL_EQ", loc), value=eq_label, inline=True)
+        embed.add_field(name=i18n.get("PANEL_EQ", loc), value=eq_display, inline=True)
 
         footer_parts = []
         if self.current_meta and "requester_name" in self.current_meta:
@@ -2540,6 +3006,7 @@ class GuildPlayer:
             old_msg = self.panel_message
             old_view = self.panel_view
             self.panel_message = None
+            self.panel_view = None
 
             if old_msg:
                 try:
@@ -2553,14 +3020,15 @@ class GuildPlayer:
                 sent_msg = await self.current_text_channel.send(embed=embed, view=view)
                 self.panel_message = sent_msg
                 self.panel_view = view
+            except Exception as e:
+                view.stop()
+                print(f"Error sending control panel: {e}")
+            finally:
                 if old_view and not old_view.is_finished():
                     try:
                         old_view.stop()
                     except Exception:
                         pass
-            except Exception as e:
-                view.stop()
-                print(f"Error sending control panel: {e}")
 
     async def update_panel_inplace(self, force: bool = False):
         async with self._panel_lock:
@@ -2584,9 +3052,21 @@ class GuildPlayer:
             except discord.NotFound:
                 new_view.stop()
                 self.panel_message = None
+                self.panel_view = None
+                if old_view and not old_view.is_finished():
+                    try:
+                        old_view.stop()
+                    except Exception:
+                        pass
             except discord.HTTPException as e:
                 new_view.stop()
                 if getattr(e, "status", None) == 404:
                     self.panel_message = None
+                    self.panel_view = None
+                    if old_view and not old_view.is_finished():
+                        try:
+                            old_view.stop()
+                        except Exception:
+                            pass
             except Exception:
                 new_view.stop()

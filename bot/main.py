@@ -1,4 +1,6 @@
 import os
+import sys
+import re
 import json
 import asyncio
 import random
@@ -8,9 +10,25 @@ import hashlib
 from typing import Optional, Dict, Any
 from collections import OrderedDict
 
-def _load_dotenv_early():
+HOT_RESTART_EXIT_CODE = 42
+
+
+def _iter_dotenv_paths():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for env_path in (os.path.join(base_dir, ".env"), "/app/.env", os.path.join(os.getcwd(), ".env")):
+    explicit = os.getenv("BOT_ENV_FILE", "").strip().strip("'\"")
+    candidates = []
+    if explicit:
+        if os.path.isabs(explicit):
+            candidates.append(explicit)
+        else:
+            candidates.append(os.path.join(base_dir, explicit))
+            candidates.append(os.path.join(os.getcwd(), explicit))
+    candidates.extend((os.path.join(base_dir, ".env"), "/app/.env", os.path.join(os.getcwd(), ".env")))
+    return candidates
+
+
+def _load_dotenv_early():
+    for env_path in _iter_dotenv_paths():
         if os.path.isfile(env_path):
             try:
                 with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -23,7 +41,11 @@ def _load_dotenv_early():
                 pass
             break
 
+
 _load_dotenv_early()
+
+BOT_INSTANCE_ID = re.sub(r"[^a-zA-Z0-9_-]", "", os.getenv("BOT_INSTANCE_ID", "main").strip()) or "main"
+_INST_SUFFIX = "" if BOT_INSTANCE_ID.lower() in ("main", "default", "primary") else f"_{BOT_INSTANCE_ID.lower()}"
 
 import discord
 from discord import app_commands
@@ -33,9 +55,9 @@ try:
 except ImportError:
     wavelink = None
 from core.resolver import UniversalResolver
-from core.player import GuildPlayer, QueuePaginator, EQ_LABELS
+from core.player import GuildPlayer, QueuePaginator, EQ_LABELS, FILTER_LABELS, _has_dj_permission
 from core.security import SecurityGateway
-from core.entitlement import EntitlementManager
+from core.entitlement import EntitlementManager, _cross_process_lock
 from core.voice_reaper import VoiceReaper
 from core.wavelink_node import WavelinkManager, SafeWavelinkPlayer
 from core.pot_manager import PotTokenManager
@@ -63,8 +85,8 @@ logging.getLogger("discord.player").setLevel(logging.WARNING)
 logging.getLogger("discord.app_commands.tree").addFilter(DiscordTimingNoiseFilter())
 
 LOCALES_DIR = "/app/bot/locales" if os.path.exists("/app/bot/locales") else os.path.join(os.path.dirname(__file__), "locales")
-COMMANDS_HASH_FILE = "/app/data/.commands_hash" if os.path.exists("/app/data") else os.path.join(os.path.dirname(__file__), ".commands_hash")
-GUILD_CMDS_CLEARED_FILE = os.path.join("/app/data" if os.path.exists("/app/data") else "data", ".guild_cmds_cleared")
+COMMANDS_HASH_FILE = ("/app/data/.commands_hash" if os.path.exists("/app/data") else os.path.join(os.path.dirname(__file__), ".commands_hash")) + _INST_SUFFIX
+GUILD_CMDS_CLEARED_FILE = os.path.join("/app/data" if os.path.exists("/app/data") else "data", f".guild_cmds_cleared{_INST_SUFFIX}")
 
 
 def _env_int(name: str, default: int = 0) -> int:
@@ -86,6 +108,8 @@ SUPPORT_INVITE_URL = os.getenv("SUPPORT_INVITE_URL", "https://discord.com/invite
 OFFICIAL_WEBSITE_URL = os.getenv("OFFICIAL_WEBSITE_URL", "https://musicbot.bybaoge.com/")
 DONATE_URL = os.getenv("DONATE_URL", "https://donate.bybaoge.com/")
 PATREON_URL = os.getenv("PATREON_URL", "https://patreon.bybaoge.com/")
+SECONDARY_BOT_INVITE_URL = os.getenv("SECONDARY_BOT_INVITE_URL", "").strip()
+BOT_REQUIRES_PREMIUM = os.getenv("BOT_REQUIRES_PREMIUM", "false").strip().lower() in ("true", "1", "yes")
 
 _MEMBERSHIP_CACHE: OrderedDict = OrderedDict()
 _MEMBERSHIP_LOCK: Optional[asyncio.Lock] = None
@@ -227,14 +251,17 @@ class MusicBot(commands.Bot):
             intents=intents,
             chunk_guilds_at_startup=False,
             activity=init_activity,
-            status=discord.Status.online
+            status=discord.Status.online,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         self.resolver = UniversalResolver()
         self.players = {}
         self.status_task = None
         self.watcher_task = None
         self._initialized = False
+        self._guild_locales_mtime: float = -1.0
         self.guild_locales = self._load_guild_locales()
+        self._guild_settings_mtime: float = -1.0
         self.guild_settings = self._load_guild_settings()
         self.i18n = i18n
         self._last_presence_text = ""
@@ -252,13 +279,44 @@ class MusicBot(commands.Bot):
         self.pot_manager = PotTokenManager(self, self.wavelink_manager)
         self.audio_bridge = AudioBridge()
         self.play_stats = PlayStatsManager()
+        self._hot_restart_requested: bool = False
+        self._hot_restart_closing: bool = False
+        self._failover_lock: asyncio.Lock = asyncio.Lock()
         self.tree.on_error = self.on_tree_error
         self._setup_resolver_alert(self.resolver)
 
+    @staticmethod
+    def _write_json_atomic(path: str, payload: Any, ensure_ascii: bool = False) -> bool:
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp_path = f"{path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=ensure_ascii)
+            try:
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp_path, path)
+                        return True
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.03 * (attempt + 1))
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except Exception:
+                    pass
+                return False
+        except Exception:
+            return False
+
     def _load_guild_locales(self) -> Dict[int, str]:
         if not os.path.isfile(GUILD_LOCALES_FILE):
+            self._guild_locales_mtime = -1.0
             return {}
         try:
+            mtime = os.path.getmtime(GUILD_LOCALES_FILE)
             with open(GUILD_LOCALES_FILE, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             if not isinstance(raw, dict):
@@ -268,25 +326,54 @@ class MusicBot(commands.Bot):
                 if not str(k).isdigit():
                     continue
                 parsed[int(k)] = str(v)
+            self._guild_locales_mtime = mtime
             return parsed
         except Exception:
-            return {}
+            return dict(getattr(self, "guild_locales", {}))
+
+    def _sync_guild_locales_from_disk(self) -> None:
+        if os.path.isfile(GUILD_LOCALES_FILE):
+            try:
+                cur_mtime = os.path.getmtime(GUILD_LOCALES_FILE)
+                if cur_mtime != getattr(self, "_guild_locales_mtime", -1.0):
+                    self.guild_locales = self._load_guild_locales()
+            except OSError:
+                pass
+
+    def set_guild_locale(self, guild_id: int, locale_val: str) -> None:
+        if not isinstance(guild_id, int) or guild_id <= 0:
+            return
+        try:
+            with _cross_process_lock(f"{GUILD_LOCALES_FILE}.lock"):
+                self._sync_guild_locales_from_disk()
+                self.guild_locales[guild_id] = str(locale_val)
+                payload = {str(k): v for k, v in self.guild_locales.items() if isinstance(k, int) and k > 0}
+                if self._write_json_atomic(GUILD_LOCALES_FILE, payload, ensure_ascii=False):
+                    try:
+                        self._guild_locales_mtime = os.path.getmtime(GUILD_LOCALES_FILE)
+                    except OSError:
+                        self._guild_locales_mtime = time.time()
+        except Exception:
+            self.guild_locales[guild_id] = str(locale_val)
 
     def save_guild_locales(self):
+        payload = {str(k): v for k, v in self.guild_locales.items() if isinstance(k, int) and k > 0}
         try:
-            os.makedirs(os.path.dirname(GUILD_LOCALES_FILE), exist_ok=True)
-            tmp_path = f"{GUILD_LOCALES_FILE}.tmp"
-            payload = {str(k): v for k, v in self.guild_locales.items() if isinstance(k, int) and k > 0}
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False)
-            os.replace(tmp_path, GUILD_LOCALES_FILE)
+            with _cross_process_lock(f"{GUILD_LOCALES_FILE}.lock"):
+                if self._write_json_atomic(GUILD_LOCALES_FILE, payload, ensure_ascii=False):
+                    try:
+                        self._guild_locales_mtime = os.path.getmtime(GUILD_LOCALES_FILE)
+                    except OSError:
+                        self._guild_locales_mtime = time.time()
         except Exception:
             pass
 
     def _load_guild_settings(self) -> Dict[int, Dict[str, Any]]:
         if not os.path.isfile(GUILD_SETTINGS_FILE):
+            self._guild_settings_mtime = -1.0
             return {}
         try:
+            mtime = os.path.getmtime(GUILD_SETTINGS_FILE)
             with open(GUILD_SETTINGS_FILE, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             if not isinstance(raw, dict):
@@ -304,43 +391,82 @@ class MusicBot(commands.Bot):
                         pass
                 if "autoplay" in v:
                     entry["autoplay"] = bool(v["autoplay"])
+                if "dj_role_id" in v:
+                    try:
+                        rid = int(v["dj_role_id"])
+                        if rid > 0:
+                            entry["dj_role_id"] = rid
+                    except (TypeError, ValueError):
+                        pass
                 if entry:
                     parsed[gid] = entry
+            self._guild_settings_mtime = mtime
             return parsed
         except Exception:
-            return {}
+            return dict(getattr(self, "guild_settings", {}))
 
     def save_guild_settings(self):
+        payload = {str(k): v for k, v in self.guild_settings.items()}
         try:
-            os.makedirs(os.path.dirname(GUILD_SETTINGS_FILE), exist_ok=True)
-            tmp_path = f"{GUILD_SETTINGS_FILE}.tmp"
-            payload = {str(k): v for k, v in self.guild_settings.items()}
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False)
-            os.replace(tmp_path, GUILD_SETTINGS_FILE)
+            with _cross_process_lock(f"{GUILD_SETTINGS_FILE}.lock"):
+                if self._write_json_atomic(GUILD_SETTINGS_FILE, payload, ensure_ascii=False):
+                    try:
+                        self._guild_settings_mtime = os.path.getmtime(GUILD_SETTINGS_FILE)
+                    except OSError:
+                        self._guild_settings_mtime = time.time()
         except Exception:
             pass
 
     def get_guild_settings(self, guild_id: int) -> Dict[str, Any]:
+        if os.path.isfile(GUILD_SETTINGS_FILE):
+            try:
+                cur_mtime = os.path.getmtime(GUILD_SETTINGS_FILE)
+                if cur_mtime != getattr(self, "_guild_settings_mtime", -1.0):
+                    self.guild_settings = self._load_guild_settings()
+            except OSError:
+                pass
         return dict(self.guild_settings.get(guild_id, {}))
 
     def update_guild_setting(self, guild_id: int, **kwargs):
         if not isinstance(guild_id, int) or guild_id <= 0:
             return
-        entry = self.guild_settings.setdefault(guild_id, {})
-        changed = False
-        if "volume" in kwargs and kwargs["volume"] is not None:
-            vol = max(0.01, min(2.0, round(float(kwargs["volume"]), 2)))
-            if entry.get("volume") != vol:
-                entry["volume"] = vol
-                changed = True
-        if "autoplay" in kwargs and kwargs["autoplay"] is not None:
-            ap = bool(kwargs["autoplay"])
-            if entry.get("autoplay") != ap:
-                entry["autoplay"] = ap
-                changed = True
-        if changed:
-            self.save_guild_settings()
+        try:
+            with _cross_process_lock(f"{GUILD_SETTINGS_FILE}.lock"):
+                self.get_guild_settings(guild_id)
+                entry = self.guild_settings.setdefault(guild_id, {})
+                changed = False
+                if "volume" in kwargs and kwargs["volume"] is not None:
+                    vol = max(0.01, min(2.0, round(float(kwargs["volume"]), 2)))
+                    if entry.get("volume") != vol:
+                        entry["volume"] = vol
+                        changed = True
+                if "autoplay" in kwargs and kwargs["autoplay"] is not None:
+                    ap = bool(kwargs["autoplay"])
+                    if entry.get("autoplay") != ap:
+                        entry["autoplay"] = ap
+                        changed = True
+                if "dj_role_id" in kwargs and kwargs["dj_role_id"] is not None:
+                    try:
+                        rid = int(kwargs["dj_role_id"])
+                    except (TypeError, ValueError):
+                        rid = 0
+                    if rid > 0:
+                        if entry.get("dj_role_id") != rid:
+                            entry["dj_role_id"] = rid
+                            changed = True
+                    else:
+                        if "dj_role_id" in entry:
+                            entry.pop("dj_role_id", None)
+                            changed = True
+                if changed:
+                    payload = {str(k): v for k, v in self.guild_settings.items()}
+                    if self._write_json_atomic(GUILD_SETTINGS_FILE, payload, ensure_ascii=False):
+                        try:
+                            self._guild_settings_mtime = os.path.getmtime(GUILD_SETTINGS_FILE)
+                        except OSError:
+                            self._guild_settings_mtime = time.time()
+        except Exception:
+            pass
 
     async def on_tree_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         orig = getattr(error, "original", error)
@@ -416,10 +542,55 @@ class MusicBot(commands.Bot):
                 except Exception:
                     pass
 
+    def is_closed(self) -> bool:
+        return bool(getattr(self, "_hot_restart_closing", False)) or super().is_closed()
+
     async def close(self):
+        if getattr(self, "_hot_restart_requested", False):
+            if getattr(self, "_hot_restart_closing", False):
+                return
+            self._hot_restart_closing = True
+            save_playback_state(self)
+            if hasattr(self, "voice_reaper") and self.voice_reaper:
+                self.voice_reaper.cancel_all()
+            ent = getattr(self, "entitlement_manager", None)
+            if ent and getattr(ent, "_recon_task", None) and not ent._recon_task.done():
+                ent._recon_task.cancel()
+            for p in list(getattr(self, "players", {}).values()):
+                t = getattr(p, "audio_task", None)
+                if t and not t.done():
+                    t.cancel()
+                if hasattr(p, "stop_ticker"):
+                    p.stop_ticker()
+            if self.watcher_task and not self.watcher_task.done():
+                self.watcher_task.cancel()
+            if self.status_task and not self.status_task.done():
+                self.status_task.cancel()
+            if hasattr(self, "resolver") and self.resolver and hasattr(self.resolver, "close"):
+                await self.resolver.close()
+            if hasattr(self, "pot_manager") and self.pot_manager:
+                await self.pot_manager.close()
+            if hasattr(self, "wavelink_manager") and self.wavelink_manager:
+                await self.wavelink_manager.detach_for_restart()
+            if hasattr(self, "audio_bridge") and self.audio_bridge:
+                await self.audio_bridge.stop()
+            try:
+                if self.ws is not None and self.ws.open:
+                    await self.ws.close(code=4000)
+            except Exception:
+                pass
+            try:
+                await self.http.close()
+            except Exception:
+                pass
+            return
+
         save_playback_state(self)
         if hasattr(self, "voice_reaper") and self.voice_reaper:
             self.voice_reaper.cancel_all()
+        ent = getattr(self, "entitlement_manager", None)
+        if ent and getattr(ent, "_recon_task", None) and not ent._recon_task.done():
+            ent._recon_task.cancel()
         if self.watcher_task and not self.watcher_task.done():
             self.watcher_task.cancel()
         if self.status_task and not self.status_task.done():
@@ -437,7 +608,7 @@ class MusicBot(commands.Bot):
     async def auto_hot_reload_loop(self):
         core_dir = os.path.join(os.path.dirname(__file__), "core")
         watch_dirs = [core_dir, LOCALES_DIR]
-        hot_reloadable_core = {"resolver.py", "player.py", "wavelink_node.py"}
+        hot_reloadable_core = {"resolver.py", "player.py", "wavelink_node.py", "entitlement.py", "pot_manager.py"}
         mtimes = {}
         for d in watch_dirs:
             if os.path.exists(d):
@@ -510,14 +681,24 @@ class MusicBot(commands.Bot):
             loop.set_exception_handler(_proactor_safe_exception_handler)
         except Exception:
             pass
+        try:
+            app_info = await self.application_info()
+            if app_info and getattr(app_info, "owner", None):
+                self.owner_id = app_info.owner.id
+        except Exception:
+            pass
         await self.tree.set_translator(CommandTranslator())
-        global_cmds = sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in self.tree.get_commands()])
+        global_cmds = sorted([c.to_dict(self.tree) for c in self.tree.get_commands()], key=lambda x: x.get("name", ""))
         guild_cmds = (
-            sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in self.tree.get_commands(guild=discord.Object(id=SUPPORT_GUILD_ID))])
+            sorted([c.to_dict(self.tree) for c in self.tree.get_commands(guild=discord.Object(id=SUPPORT_GUILD_ID))], key=lambda x: x.get("name", ""))
             if SUPPORT_GUILD_ID
             else []
         )
-        hash_payload = f"i18n_v4_eq4|{get_localization_hash()}|{''.join(global_cmds)}|{''.join(guild_cmds)}"
+        hash_payload = json.dumps(
+            {"v": "i18n_v5_schema", "loc": get_localization_hash(), "g": global_cmds, "s": guild_cmds},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
         curr_hash = hashlib.sha256(hash_payload.encode("utf-8")).hexdigest()
         force_sync = os.getenv("FORCE_SYNC_COMMANDS", "0") == "1"
         prev_hash = ""
@@ -543,7 +724,8 @@ class MusicBot(commands.Bot):
                 print(f"Command sync failed: {e}")
         else:
             print("Commands up to date. Skipped sync to prevent Gateway rate-limits.")
-        await self.wavelink_manager.connect_node(attempts=3, retry_delay=2.0)
+        saved_sessions = peek_saved_lavalink_sessions()
+        await self.wavelink_manager.connect_nodes(attempts=3, retry_delay=2.0, saved_sessions=saved_sessions)
         if self.wavelink_manager.node is not None and not self.wavelink_manager.is_connected():
             for _ in range(20):
                 if self.wavelink_manager.is_connected():
@@ -555,7 +737,11 @@ class MusicBot(commands.Bot):
                 await self.audio_bridge.start()
             if hasattr(self, "pot_manager") and self.pot_manager:
                 self.pot_manager.trigger_refresh()
-            print(f"Audio Backend: Lavalink 4.2+ ({self.wavelink_manager.node_uri}) + AudioBridge")
+            nodes_summary = ", ".join(
+                f"{getattr(n, 'identifier', 'node')}={getattr(n, 'uri', '?')}"
+                for n in self.wavelink_manager.get_connected_nodes()
+            ) or self.wavelink_manager.node_uri
+            print(f"Audio Backend: Lavalink 4.2+ ({nodes_summary}) + AudioBridge")
 
         if self.wavelink_manager.is_connected():
             await _on_lavalink_connected()
@@ -588,6 +774,7 @@ class MusicBot(commands.Bot):
         return None
 
     def get_guild_locale(self, guild: Optional[discord.Guild], user_locale: Optional[object] = None) -> str:
+        self._sync_guild_locales_from_disk()
         if guild and guild.id in self.guild_locales:
             return self.guild_locales[guild.id]
         mapped_user = self._map_discord_locale(user_locale)
@@ -850,6 +1037,9 @@ class MusicBot(commands.Bot):
         guild = member.guild
         if self.user and member.id == self.user.id and before.channel is not None and after.channel is None:
             self.voice_reaper.cancel_timer(guild.id)
+            kicked_gp = self.players.get(guild.id)
+            if kicked_gp and hasattr(kicked_gp, "update_voice_channel_status"):
+                asyncio.create_task(kicked_gp.update_voice_channel_status("", channel=before.channel))
             async def _graceful_kicked_cleanup(target_guild: discord.Guild):
                 await asyncio.sleep(5.0)
                 vc_now = target_guild.voice_client
@@ -865,6 +1055,15 @@ class MusicBot(commands.Bot):
                         self.players.pop(target_guild.id, None)
             asyncio.create_task(_graceful_kicked_cleanup(guild))
             return
+
+        if self.user and member.id == self.user.id and before.channel is not None and after.channel is not None and before.channel != after.channel:
+            moved_gp = self.players.get(guild.id)
+            if moved_gp and hasattr(moved_gp, "update_voice_channel_status"):
+                asyncio.create_task(moved_gp.update_voice_channel_status("", channel=before.channel))
+                if moved_gp.current:
+                    status_text = moved_gp._format_voice_status("⏸️" if moved_gp.vc_is_paused() else "🎵", moved_gp.current.get("title"))
+                    if status_text:
+                        asyncio.create_task(moved_gp.update_voice_channel_status(status_text, channel=after.channel))
 
         async def _disconnect_cb(guild: discord.Guild):
             p = self.players.pop(guild.id, None)
@@ -912,13 +1111,120 @@ class MusicBot(commands.Bot):
 
     async def on_wavelink_node_ready(self, payload):
         node = getattr(payload, "node", None)
-        resumed = getattr(payload, "resumed", False)
+        resumed = bool(getattr(payload, "resumed", False))
         uri = getattr(node, "uri", None) or self.wavelink_manager.node_uri
-        print(f"[Lavalink] Node ready ({uri}, resumed={resumed})")
+        nid = getattr(node, "identifier", "primary")
+        print(f"[Lavalink] Node ready ([{nid}] {uri}, resumed={resumed})")
+        self.wavelink_manager.mark_node_ready(nid, resumed)
+        self.wavelink_manager._sync_primary_pointer()
         if hasattr(self, "audio_bridge") and self.audio_bridge and not self.audio_bridge.is_running:
             await self.audio_bridge.start()
         if not resumed and hasattr(self, "pot_manager") and self.pot_manager:
+            self.pot_manager.invalidate_node(uri)
             self.pot_manager.trigger_refresh()
+
+    async def on_wavelink_node_disconnected(self, payload):
+        if getattr(self, "_hot_restart_requested", False) or self.is_closed():
+            return
+        dead_node = getattr(payload, "node", payload)
+        nid = getattr(dead_node, "identifier", "?")
+        uri = getattr(dead_node, "uri", "?")
+        if hasattr(self, "pot_manager") and self.pot_manager and uri and uri != "?":
+            self.pot_manager.invalidate_node(uri)
+        self.wavelink_manager._sync_primary_pointer()
+        standby = self.wavelink_manager.get_best_node()
+        logging.getLogger("discord.player").warning(
+            "[Lavalink] Node disconnected ([%s] %s); standby=%s",
+            nid,
+            uri,
+            getattr(standby, "identifier", None),
+        )
+        if standby is not None and standby is not dead_node:
+            asyncio.create_task(self._failover_players_from_node(dead_node, standby))
+
+    async def _failover_players_from_node(self, dead_node, standby_node):
+        if wavelink is None or standby_node is None:
+            return
+        async with self._failover_lock:
+            if getattr(self, "_hot_restart_requested", False) or self.is_closed():
+                return
+            dead_id = getattr(dead_node, "identifier", None)
+            for gid, gp in list(self.players.items()):
+                vc = gp.voice_client
+                if vc is None or not gp.is_lavalink_vc(vc):
+                    continue
+                vc_node = getattr(vc, "node", None)
+                is_on_dead = (vc_node is dead_node) or (dead_id and getattr(vc_node, "identifier", None) == dead_id)
+                if not is_on_dead:
+                    continue
+                if not (gp.current or gp.queue or not getattr(gp, "auto_disconnect", True)):
+                    continue
+
+                guild = self.get_guild(gid)
+                v_channel = getattr(vc, "channel", None)
+                if v_channel is None and guild and guild.me and guild.me.voice:
+                    v_channel = guild.me.voice.channel
+                if v_channel is None:
+                    continue
+
+                elapsed = gp.get_elapsed_seconds() if (gp.vc_is_playing() or gp.vc_is_paused()) else 0
+                cur_item = gp.current_meta or gp.current
+                migrated = False
+                if SafeWavelinkPlayer is not None and hasattr(SafeWavelinkPlayer, "create_migrated"):
+                    try:
+                        gp.voice_client = await SafeWavelinkPlayer.create_migrated(self, v_channel, standby_node, vc)
+                        migrated = True
+                    except Exception as mig_exc:
+                        logging.getLogger("discord.player").info(
+                            "[Lavalink] Seamless migration fallback in guild %s: %s",
+                            gid,
+                            mig_exc,
+                        )
+                if not migrated:
+                    try:
+                        if hasattr(vc, "cleanup"):
+                            vc.cleanup()
+                    except Exception:
+                        pass
+                    if guild is not None:
+                        try:
+                            await guild.change_voice_state(channel=None)
+                            await asyncio.sleep(0.4)
+                        except Exception:
+                            pass
+                    try:
+                        wl_cls = self.wavelink_manager.make_player_cls(standby_node)
+                        new_vc = await asyncio.wait_for(
+                            v_channel.connect(cls=wl_cls, self_deaf=True, timeout=10.0, reconnect=True),
+                            timeout=10.0,
+                        )
+                        gp.voice_client = new_vc
+                    except Exception as exc:
+                        logging.getLogger("discord.player").warning(
+                            "[Lavalink] Standby failover connect failed in guild %s: %s",
+                            gid,
+                            exc,
+                        )
+                        continue
+
+                if cur_item:
+                    resume_item = dict(cur_item)
+                    if elapsed > 0 and not resume_item.get("is_live"):
+                        resume_item["start_offset"] = elapsed
+                    resume_item["_is_resumed_segment"] = True
+                    async with gp.lock:
+                        gp.queue.insert(0, resume_item)
+                gp._active_playable_id = None
+                gp.play_next_event.set()
+                gp.queue_event.set()
+                gp.ensure_audio_task()
+                logging.getLogger("discord.player").warning(
+                    "[Lavalink] Failed over guild %s from [%s] to standby [%s] (offset=%ss)",
+                    gid,
+                    dead_id,
+                    getattr(standby_node, "identifier", "?"),
+                    elapsed,
+                )
 
     def get_player(self, guild_id: int) -> GuildPlayer:
         if guild_id not in self.players:
@@ -931,8 +1237,10 @@ bot = MusicBot()
 async def global_command_rate_limit(interaction: discord.Interaction) -> bool:
     if interaction.type != discord.InteractionType.application_command:
         return True
+    cmd_name = getattr(getattr(interaction, "command", None), "name", "")
+    win = 2.5 if cmd_name == "play" else 2.0
     ok, remaining = bot.security_gateway.enforce_cooldown(
-        interaction.user.id, action_type="command", window=2.0
+        interaction.user.id, action_type="command", window=win
     )
     if not ok:
         loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
@@ -959,13 +1267,17 @@ async def sync(ctx: commands.Context, scope: str = "guild"):
             await bot.tree.sync(guild=discord.Object(id=SUPPORT_GUILD_ID))
         except Exception:
             pass
-    global_cmds = sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in bot.tree.get_commands()])
+    global_cmds = sorted([c.to_dict(bot.tree) for c in bot.tree.get_commands()], key=lambda x: x.get("name", ""))
     guild_cmds = (
-        sorted([f"{c.name}:{getattr(c, 'description', '')}" for c in bot.tree.get_commands(guild=discord.Object(id=SUPPORT_GUILD_ID))])
+        sorted([c.to_dict(bot.tree) for c in bot.tree.get_commands(guild=discord.Object(id=SUPPORT_GUILD_ID))], key=lambda x: x.get("name", ""))
         if SUPPORT_GUILD_ID
         else []
     )
-    hash_payload = f"i18n_v4_eq4|{get_localization_hash()}|{''.join(global_cmds)}|{''.join(guild_cmds)}"
+    hash_payload = json.dumps(
+        {"v": "i18n_v5_schema", "loc": get_localization_hash(), "g": global_cmds, "s": guild_cmds},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
     curr_hash = hashlib.sha256(hash_payload.encode("utf-8")).hexdigest()
     try:
         with open(COMMANDS_HASH_FILE, "w", encoding="utf-8") as f:
@@ -985,6 +1297,10 @@ def check_voice_control_permission(interaction: discord.Interaction, player: Opt
     vc = player.voice_client
     listeners = [m for m in vc.channel.members if not m.bot]
     if not listeners:
+        if not getattr(player, "auto_disconnect", True):
+            dj_ok, dj_role_id = _has_dj_permission(bot, interaction.guild, interaction.user, voice_channel=None)
+            if not dj_ok and dj_role_id:
+                return False, bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>")
         return True, None
     if not interaction.user.voice or interaction.user.voice.channel != vc.channel:
         msgs = {
@@ -994,6 +1310,9 @@ def check_voice_control_permission(interaction: discord.Interaction, player: Opt
             "ja_JP": "この操作を行うにはボットと同じボイスチャンネルにいる必要があります。"
         }
         return False, msgs.get(loc, "You must be in the same voice channel.")
+    dj_ok, dj_role_id = _has_dj_permission(bot, interaction.guild, interaction.user, vc.channel)
+    if not dj_ok and dj_role_id:
+        return False, bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>")
     return True, None
 
 
@@ -1023,10 +1342,6 @@ async def play_autocomplete(interaction: discord.Interaction, current: str) -> l
 @app_commands.autocomplete(search=play_autocomplete)
 async def play(interaction: discord.Interaction, search: str):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
-
-    cooldown_ok, remaining = bot.security_gateway.enforce_cooldown(interaction.user.id, action_type="play", window=2.5)
-    if not cooldown_ok:
-        return await interaction.response.send_message(bot.i18n.get("RATE_LIMITED", loc, time=f"{remaining:.1f}"), ephemeral=True)
 
     search = bot.security_gateway.sanitize_and_truncate(search)
     if not search:
@@ -1060,7 +1375,7 @@ async def play(interaction: discord.Interaction, search: str):
 
     is_member, is_patron = await asyncio.gather(
         check_official_guild_membership(bot, interaction.user.id),
-        bot.entitlement_manager.is_patron(interaction.user.id),
+        bot.entitlement_manager.has_premium(interaction.user.id, interaction.guild_id),
     )
     if not is_member:
         embed = discord.Embed(
@@ -1072,6 +1387,16 @@ async def play(interaction: discord.Interaction, search: str):
         view.add_item(discord.ui.Button(label=bot.i18n.get("BTN_COMMUNITY", loc), url=SUPPORT_INVITE_URL, style=discord.ButtonStyle.link))
         view.add_item(discord.ui.Button(label=bot.i18n.get("BTN_WEBSITE", loc), url=OFFICIAL_WEBSITE_URL, style=discord.ButtonStyle.link))
         view.add_item(discord.ui.Button(label=bot.i18n.get("BTN_DONATE", loc), url=DONATE_URL, style=discord.ButtonStyle.link))
+        return await interaction.followup.send(embed=embed, view=view)
+
+    if BOT_REQUIRES_PREMIUM and not is_patron:
+        embed = discord.Embed(
+            title=bot.i18n.get("PATREON_TITLE", loc),
+            description=bot.i18n.get("PATREON_SECONDARY_DESC", loc),
+            color=0xf39c12,
+        )
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label=bot.i18n.get("PATREON_BTN_LABEL", loc), url=PATREON_URL, style=discord.ButtonStyle.link))
         return await interaction.followup.send(embed=embed, view=view)
 
     player = bot.get_player(interaction.guild_id)
@@ -1091,7 +1416,7 @@ async def play(interaction: discord.Interaction, search: str):
 
     async def _connect_vc(target_channel):
         if bot.wavelink_manager.is_connected() and wavelink is not None:
-            wl_cls = SafeWavelinkPlayer or wavelink.Player
+            wl_cls = bot.wavelink_manager.make_player_cls()
             return await target_channel.connect(cls=wl_cls, self_deaf=True, timeout=12.0, reconnect=True)
         return await target_channel.connect(self_deaf=True, timeout=12.0, reconnect=True)
 
@@ -1186,6 +1511,16 @@ async def play(interaction: discord.Interaction, search: str):
                 "en_US": "The bot is currently playing in another channel with active listeners and cannot be moved.",
                 "ja_JP": "ボットは現在他のチャンネルで再生中であり、リスナーがいるため移動できません。"
             }
+            if SECONDARY_BOT_INVITE_URL.startswith("http"):
+                view = discord.ui.View()
+                view.add_item(
+                    discord.ui.Button(
+                        label=bot.i18n.get("INVITE_SECONDARY_BTN_LABEL", loc),
+                        url=SECONDARY_BOT_INVITE_URL,
+                        style=discord.ButtonStyle.link,
+                    )
+                )
+                return await interaction.followup.send(msgs.get(loc, "Bot is playing in another channel with listeners."), view=view)
             return await interaction.followup.send(msgs.get(loc, "Bot is playing in another channel with listeners."))
         err_type = type(e).__name__
         err_body = str(e).strip()
@@ -1217,12 +1552,16 @@ async def play(interaction: discord.Interaction, search: str):
 
         tracks = tracks[:allowance]
         is_playing = (player.current is not None or bool(player.queue))
+        player.reset_autoplay_breaker()
         for track in tracks:
             t_copy = dict(track)
             t_copy["requester_id"] = interaction.user.id
             t_copy["requester_name"] = interaction.user.display_name
             player.queue.append(t_copy)
         player.ensure_audio_task()
+        if player.auto_disconnect and hasattr(bot, "voice_reaper") and player.voice_client and getattr(player.voice_client, "channel", None):
+            if bot.voice_reaper.is_channel_empty(player.voice_client.channel):
+                bot.voice_reaper.schedule_reap(interaction.guild, lambda g: player._reap_empty_guild(g))
         if is_playing and player.queue:
             if player.is_lavalink_vc():
                 if len(player.queue) == 1:
@@ -1238,8 +1577,19 @@ async def play(interaction: discord.Interaction, search: str):
 async def _set_language_handler(interaction: discord.Interaction, lang: app_commands.Choice[str]):
     if interaction.guild_id is None:
         return
-    bot.guild_locales[interaction.guild_id] = lang.value
-    bot.save_guild_locales()
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    perms = getattr(interaction.user, "guild_permissions", None)
+    is_admin = bool(perms and (perms.administrator or perms.manage_guild))
+    is_owner = await bot.is_owner(interaction.user)
+    if not is_admin and not is_owner:
+        denied = {
+            "zh_TW": "❌ 只有伺服器管理員（`管理伺服器` 權限）可以變更顯示語言。",
+            "zh_CN": "❌ 只有服务器管理员（`管理服务器` 权限）可以变更显示语言。",
+            "en_US": "❌ Only server administrators (`Manage Server`) can change the server language.",
+            "ja_JP": "❌ サーバー言語の変更はサーバー管理者（サーバー管理権限）のみ実行できます。",
+        }
+        return await interaction.response.send_message(denied.get(loc, denied["en_US"]), ephemeral=True)
+    bot.set_guild_locale(interaction.guild_id, lang.value)
     msg = bot.i18n.get("LANG_SWITCHED", lang.value)
     player = bot.players.get(interaction.guild_id)
     if player is not None:
@@ -1297,12 +1647,12 @@ async def seek(interaction: discord.Interaction, timestamp: str):
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
-    if player.current.get("is_live"):
+    if player.current.get("is_live") or getattr(player, "_current_used_bridge", False) or (player.is_lavalink_vc() and not getattr(getattr(player.voice_client, "current", None), "is_seekable", True)):
         live_msgs = {
-            "zh_TW": "直播串流不支援進度跳轉。",
-            "zh_CN": "直播流不支持进度跳转。",
-            "en_US": "Live streams cannot be seeked.",
-            "ja_JP": "ライブ配信はシークできません。",
+            "zh_TW": "目前串流不支援進度跳轉。",
+            "zh_CN": "当前流不支持进度跳转。",
+            "en_US": "This stream cannot be seeked.",
+            "ja_JP": "このストリームはシークできません。",
         }
         return await interaction.response.send_message(live_msgs.get(loc, "Live stream."), ephemeral=True)
 
@@ -1338,9 +1688,11 @@ async def seek(interaction: discord.Interaction, timestamp: str):
         await interaction.response.defer()
     except (discord.NotFound, discord.HTTPException):
         return
-    await player.seek(seconds)
+    ok = await player.seek(seconds)
+    if not ok:
+        return await interaction.followup.send(bot.i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
     await interaction.followup.send(
-        bot.i18n.get("CMD_SEEKED", loc, timestamp=f"{seconds // 60:02d}:{seconds % 60:02d}")
+        bot.i18n.get("CMD_SEEKED", loc, timestamp=_format_np_ts(seconds))
     )
 
 @bot.tree.command(name="autoleave", description=T("Toggle auto-disconnect / 24/7 stay mode", "cmd_autoleave"))
@@ -1361,8 +1713,12 @@ async def autoleave(interaction: discord.Interaction, mode: Optional[app_command
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
     target_auto_disconnect = (mode.value == "on") if mode is not None else (not player.auto_disconnect)
+    try:
+        await interaction.response.defer()
+    except (discord.NotFound, discord.HTTPException):
+        return
     if not target_auto_disconnect:
-        is_patron = await bot.entitlement_manager.can_use_247(interaction.user.id)
+        is_patron = await bot.entitlement_manager.can_use_247(interaction.user.id, interaction.guild_id)
         if not is_patron:
             embed = discord.Embed(
                 title=bot.i18n.get("PATREON_TITLE", loc),
@@ -1371,23 +1727,17 @@ async def autoleave(interaction: discord.Interaction, mode: Optional[app_command
             )
             view = discord.ui.View()
             view.add_item(discord.ui.Button(label=bot.i18n.get("PATREON_BTN_LABEL", loc), url=PATREON_URL, style=discord.ButtonStyle.link))
-            return await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+            return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
     player.auto_disconnect = target_auto_disconnect
     player.mode_247_enabled_by = interaction.user.id if not player.auto_disconnect else None
-    if player.auto_disconnect and getattr(player.voice_client, "channel", None) and hasattr(bot, "voice_reaper"):
+    if not player.auto_disconnect and hasattr(bot, "voice_reaper"):
+        bot.voice_reaper.cancel_timer(interaction.guild_id)
+    elif player.auto_disconnect and getattr(player.voice_client, "channel", None) and hasattr(bot, "voice_reaper"):
         if bot.voice_reaper.is_channel_empty(player.voice_client.channel):
-            async def _dc(g: discord.Guild):
-                p = bot.players.pop(g.id, None)
-                if p:
-                    if hasattr(p, "clear_panel_buttons"):
-                        await p.clear_panel_buttons()
-                    p.stop_current()
-                    await p.disconnect_voice()
-                    p.destroy()
-            bot.voice_reaper.schedule_reap(interaction.guild, _dc)
+            bot.voice_reaper.schedule_reap(interaction.guild, lambda g: player._reap_empty_guild(g))
     status = bot.i18n.get("STATUS_ON", loc) if player.auto_disconnect else bot.i18n.get("MODE_OFF", loc)
     auto_leave_label = bot.i18n.get("PANEL_AUTODISCONNECT", loc)
-    await interaction.response.send_message(f"{auto_leave_label}: {status}")
+    await interaction.followup.send(f"{auto_leave_label}: {status}")
     await player.update_panel_inplace(force=True)
 
 @bot.tree.command(name="skip", description=T("Skip the current track (supports voting)", "cmd_skip"))
@@ -1420,18 +1770,21 @@ async def skipto(interaction: discord.Interaction, index: int):
         user_perms = getattr(interaction.user, "guild_permissions", None)
         is_admin = bool(user_perms and (user_perms.manage_guild or user_perms.administrator))
         is_owner = (interaction.user.id == getattr(bot, "owner_id", None)) or (interaction.user.id in (getattr(bot, "owner_ids", None) or ()))
+        settings = bot.get_guild_settings(interaction.guild_id)
+        dj_id = int(settings.get("dj_role_id") or 0)
+        is_dj = bool(dj_id > 0 and any(r.id == dj_id for r in (getattr(interaction.user, "roles", ()) or ())))
         is_requester = bool(player.current_meta and interaction.user.id == player.current_meta.get("requester_id"))
-        if not (is_admin or is_owner or is_requester):
+        if not (is_admin or is_owner or is_dj or is_requester):
             try:
                 is_owner = await bot.is_owner(interaction.user)
             except Exception:
                 is_owner = False
-        if not (is_admin or is_owner or is_requester):
+        if not (is_admin or is_owner or is_dj or is_requester):
             denied_msgs = {
-                "zh_TW": "多人收聽時，僅管理員或當前曲目點播者可直接使用跳轉指令。",
-                "zh_CN": "多人收听时，仅管理员或当前曲目点播者可直接使用跳转指令。",
-                "en_US": "When multiple listeners are present, only admins or the track requester can use /skipto.",
-                "ja_JP": "複数人がリスニング中は、管理者またはリクエスト者のみ /skipto を使用できます。",
+                "zh_TW": "多人收聽時，僅管理員、DJ 身分組或當前曲目點播者可直接使用跳轉指令。",
+                "zh_CN": "多人收听时，仅管理员、DJ 身份组或当前曲目点播者可直接使用跳转指令。",
+                "en_US": "When multiple listeners are present, only admins, DJ role members, or the track requester can use /skipto.",
+                "ja_JP": "複数人がリスニング中は、管理者・DJ・リクエスト者のみ /skipto を使用できます。",
             }
             return await interaction.response.send_message(denied_msgs.get(loc, "Permission denied."), ephemeral=True)
 
@@ -1455,11 +1808,15 @@ async def pause(interaction: discord.Interaction):
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
+    try:
+        await interaction.response.defer()
+    except (discord.NotFound, discord.HTTPException):
+        return
     if await player.pause_async():
-        await interaction.response.send_message(bot.i18n.get("CMD_PAUSED", loc))
+        await interaction.followup.send(bot.i18n.get("CMD_PAUSED", loc))
         await player.update_panel_inplace(force=True)
     else:
-        await interaction.response.send_message(bot.i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
+        await interaction.followup.send(bot.i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
 
 @bot.tree.command(name="resume", description=T("Resume playback", "cmd_resume"))
 @app_commands.guild_only()
@@ -1471,11 +1828,15 @@ async def resume(interaction: discord.Interaction):
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
+    try:
+        await interaction.response.defer()
+    except (discord.NotFound, discord.HTTPException):
+        return
     if await player.resume_async():
-        await interaction.response.send_message(bot.i18n.get("CMD_RESUMED", loc))
+        await interaction.followup.send(bot.i18n.get("CMD_RESUMED", loc))
         await player.update_panel_inplace(force=True)
     else:
-        await interaction.response.send_message(bot.i18n.get("CMD_NOT_PAUSED", loc), ephemeral=True)
+        await interaction.followup.send(bot.i18n.get("CMD_NOT_PAUSED", loc), ephemeral=True)
 
 @bot.tree.command(name="stop", description=T("Stop playback, clear the queue, and disconnect", "cmd_stop"))
 @app_commands.guild_only()
@@ -1485,11 +1846,29 @@ async def stop(interaction: discord.Interaction):
     if not player:
         g_vc = interaction.guild.voice_client if interaction.guild else None
         if g_vc:
+            g_ch = getattr(g_vc, "channel", None)
+            if g_ch is not None:
+                listeners = [m for m in g_ch.members if not m.bot]
+                if listeners and (not interaction.user.voice or interaction.user.voice.channel != g_ch):
+                    same_msgs = {
+                        "zh_TW": "你必須與機器人在同一個語音頻道中才能執行此操作。",
+                        "zh_CN": "你必须与机器人在同一个语音频道中才能执行此操作。",
+                        "en_US": "You must be in the same voice channel as the bot to perform this action.",
+                        "ja_JP": "この操作を行うにはボットと同じボイスチャンネルにいる必要があります。",
+                    }
+                    return await interaction.response.send_message(same_msgs.get(loc, same_msgs["en_US"]), ephemeral=True)
+                dj_ok, dj_role_id = _has_dj_permission(bot, interaction.guild, interaction.user, g_ch)
+                if not dj_ok and dj_role_id:
+                    return await interaction.response.send_message(bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>"), ephemeral=True)
+            try:
+                await interaction.response.defer()
+            except (discord.NotFound, discord.HTTPException):
+                return
             try:
                 await g_vc.disconnect(force=True)
             except Exception:
                 pass
-            return await interaction.response.send_message(bot.i18n.get("CMD_STOPPED", loc))
+            return await interaction.followup.send(bot.i18n.get("CMD_STOPPED", loc))
         return await interaction.response.send_message(bot.i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
@@ -1522,6 +1901,10 @@ async def queue(interaction: discord.Interaction):
         player._detected_locale = loc
     paginator = QueuePaginator(player.queue if player else [], player.current if player else None, locale=loc)
     await interaction.response.send_message(embed=paginator.make_embed(), view=paginator)
+    try:
+        paginator.message = await interaction.original_response()
+    except Exception:
+        pass
 
 def _format_np_ts(seconds: int) -> str:
     sec = max(0, int(seconds))
@@ -1698,6 +2081,20 @@ async def volume(interaction: discord.Interaction, level: int):
         return await interaction.response.send_message(bot.i18n.get("CMD_VOLUME_RANGE", loc), ephemeral=True)
     player = bot.players.get(interaction.guild_id)
     if not player:
+        dj_ok, dj_role_id = _has_dj_permission(bot, interaction.guild, interaction.user, voice_channel=None)
+        if not dj_ok and dj_role_id:
+            return await interaction.response.send_message(bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>"), ephemeral=True)
+        perms = getattr(interaction.user, "guild_permissions", None)
+        is_admin = bool(perms and (perms.administrator or perms.manage_guild))
+        if not is_admin and not dj_role_id and not await bot.is_owner(interaction.user):
+            # When DJ role is unset and nothing is playing, restrict persistent server volume changes to admins
+            denied_vol = {
+                "zh_TW": "❌ 未播放時僅伺服器管理員（或 DJ 身分組）可變更預設音量。",
+                "zh_CN": "❌ 未播放时仅服务器管理员（或 DJ 身份组）可变更默认音量。",
+                "en_US": "❌ When nothing is playing, only admins (or DJ role) can change the saved server volume.",
+                "ja_JP": "❌ 未再生時は管理者（または DJ ロール）のみサーバー音量を変更できます。",
+            }
+            return await interaction.response.send_message(denied_vol.get(loc, denied_vol["en_US"]), ephemeral=True)
         bot.update_guild_setting(interaction.guild_id, volume=level / 100.0)
         return await interaction.response.send_message(bot.i18n.get("CMD_VOLUME_SET", loc, level=level))
     allowed, err_msg = check_voice_control_permission(interaction, player)
@@ -1735,7 +2132,7 @@ async def equalizer(interaction: discord.Interaction, preset: app_commands.Choic
     except (discord.NotFound, discord.HTTPException):
         return
     if preset.value != "flat":
-        is_patron = await bot.entitlement_manager.can_use_equalizer(interaction.user.id)
+        is_patron = await bot.entitlement_manager.can_use_equalizer(interaction.user.id, interaction.guild_id)
         if not is_patron:
             embed = discord.Embed(
                 title=bot.i18n.get("PATREON_TITLE", loc),
@@ -1749,6 +2146,225 @@ async def equalizer(interaction: discord.Interaction, preset: app_commands.Choic
     player.eq_enabled_by = interaction.user.id if preset.value != "flat" else None
     eq_label = EQ_LABELS.get(loc, EQ_LABELS["zh_TW"]).get(preset.value, str(preset.name))
     await interaction.followup.send(bot.i18n.get("CMD_EQ_SET", loc, label=eq_label), ephemeral=True)
+
+
+@bot.tree.command(name="filter", description=T("Apply real-time DSP audio effect filter (Premium)", "cmd_filter"))
+@app_commands.guild_only()
+@app_commands.describe(preset=T("Select audio effect filter", "arg_filter_preset"))
+@app_commands.choices(preset=[
+    app_commands.Choice(name=T("Off", "choice_filter_off"), value="off"),
+    app_commands.Choice(name=T("Nightcore", "choice_filter_nightcore"), value="nightcore"),
+    app_commands.Choice(name=T("8D Audio", "choice_filter_8d"), value="8d"),
+    app_commands.Choice(name=T("Vaporwave", "choice_filter_vaporwave"), value="vaporwave"),
+    app_commands.Choice(name=T("Karaoke", "choice_filter_karaoke"), value="karaoke"),
+    app_commands.Choice(name=T("Soft Low-Pass", "choice_filter_lowpass"), value="lowpass"),
+])
+async def filter_cmd(interaction: discord.Interaction, preset: app_commands.Choice[str]):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    player = bot.players.get(interaction.guild_id)
+    if not player or not player.voice_client:
+        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
+    if not player.is_lavalink_vc():
+        return await interaction.response.send_message(bot.i18n.get("CMD_FILTER_LAVALINK_ONLY", loc), ephemeral=True)
+    if interaction.guild_id not in bot.guild_locales:
+        player._detected_locale = loc
+    allowed, err_msg = check_voice_control_permission(interaction, player)
+    if not allowed:
+        return await interaction.response.send_message(err_msg, ephemeral=True)
+    try:
+        await interaction.response.defer(ephemeral=True)
+    except (discord.NotFound, discord.HTTPException):
+        return
+    if preset.value != "off":
+        has_vip = await bot.entitlement_manager.can_use_filter(interaction.user.id, interaction.guild_id)
+        if not has_vip:
+            embed = discord.Embed(
+                title=bot.i18n.get("PATREON_TITLE", loc),
+                description=bot.i18n.get("PATREON_FILTER_DESC", loc),
+                color=0xf39c12,
+            )
+            view = discord.ui.View()
+            view.add_item(discord.ui.Button(label=bot.i18n.get("PATREON_BTN_LABEL", loc), url=PATREON_URL, style=discord.ButtonStyle.link))
+            return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+    await player.set_filter(preset.value)
+    player.filter_enabled_by = interaction.user.id if preset.value != "off" else None
+    flt_label = FILTER_LABELS.get(loc, FILTER_LABELS["zh_TW"]).get(preset.value, str(preset.name))
+    await interaction.followup.send(bot.i18n.get("CMD_FILTER_SET", loc, label=flt_label), ephemeral=True)
+
+
+@bot.tree.command(name="premium", description=T("Manage Patreon VIP server slots and check status", "cmd_premium"))
+@app_commands.guild_only()
+@app_commands.describe(action=T("Action: status, activate server VIP, or deactivate", "arg_premium_action"))
+@app_commands.choices(action=[
+    app_commands.Choice(name=T("Status", "choice_premium_status"), value="status"),
+    app_commands.Choice(name=T("Activate", "choice_premium_activate"), value="activate"),
+    app_commands.Choice(name=T("Deactivate", "choice_premium_deactivate"), value="deactivate"),
+])
+async def premium_cmd(interaction: discord.Interaction, action: Optional[app_commands.Choice[str]] = None):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    act = action.value if action is not None else "status"
+    try:
+        await interaction.response.defer(ephemeral=True)
+    except (discord.NotFound, discord.HTTPException):
+        return
+
+    ent = bot.entitlement_manager
+    uid = interaction.user.id
+    gid = interaction.guild_id
+    gname = interaction.guild.name if interaction.guild else str(gid)
+
+    if act == "activate":
+        ok, code, info = await ent.activate_guild(uid, gid, gname)
+        if code == "ACTIVATED":
+            msgs = {
+                "zh_TW": f"✅ 已為 **{gname}** 啟用全伺服器 VIP 特權！（名額使用：`{info['used']}/{info['limit']}`）\n本群所有成員現在都能使用 24/7 掛台、15 段 EQ、`/filter` 音效濾鏡、200 首點歌上限與分身機器人。",
+                "zh_CN": f"✅ 已为 **{gname}** 启用全服务器 VIP 特权！（名额使用：`{info['used']}/{info['limit']}`）\n本群所有成员现在都能使用 24/7 挂台、15 段 EQ、`/filter` 音效滤镜、200 首点歌上限与分身机器人。",
+                "en_US": f"✅ Activated server-wide VIP perks for **{gname}**! (Slots used: `{info['used']}/{info['limit']}`)\nEveryone in this server can now use 24/7 mode, 15-band EQ, `/filter` FX, 200-track queue limit, and secondary bot access.",
+                "ja_JP": f"✅ **{gname}** のサーバー全体 VIP 特典を有効化しました！（スロット使用：`{info['used']}/{info['limit']}`）",
+            }
+            return await interaction.followup.send(msgs.get(loc, msgs["en_US"]), ephemeral=True)
+        if code == "ALREADY_ACTIVE":
+            msgs = {
+                "zh_TW": f"ℹ️ **{gname}** 目前已由你啟用伺服器 VIP 特權（名額：`{info['used']}/{info['limit']}`）。",
+                "zh_CN": f"ℹ️ **{gname}** 目前已由你启用服务器 VIP 特权（名额：`{info['used']}/{info['limit']}`）。",
+                "en_US": f"ℹ️ **{gname}** is already activated by you (Slots: `{info['used']}/{info['limit']}`).",
+                "ja_JP": f"ℹ️ **{gname}** はすでにあなたによって VIP 有効化されています（スロット：`{info['used']}/{info['limit']}`）。",
+            }
+            return await interaction.followup.send(msgs.get(loc, msgs["en_US"]), ephemeral=True)
+        if code == "ALREADY_ACTIVATED_BY_OTHER":
+            msgs = {
+                "zh_TW": f"ℹ️ **{gname}** 目前已由其他贊助者（<@{info.get('activated_by')}>）啟用伺服器 VIP，無需重複消耗你的名額。",
+                "zh_CN": f"ℹ️ **{gname}** 目前已由其他赞助者（<@{info.get('activated_by')}>）启用服务器 VIP，无需重复消耗你的名额。",
+                "en_US": f"ℹ️ **{gname}** already has server VIP activated by <@{info.get('activated_by')}>.",
+                "ja_JP": f"ℹ️ **{gname}** はすでに別の支援者（<@{info.get('activated_by')}>）により VIP 有効化されています。",
+            }
+            return await interaction.followup.send(msgs.get(loc, msgs["en_US"]), ephemeral=True)
+        if code == "SLOT_LIMIT_REACHED":
+            bound_lines = "\n".join(
+                f"• `{g.get('guild_name') or g.get('guild_id')}` (`{g.get('guild_id')}`)"
+                for g in (info.get("guilds") or [])
+            )
+            msgs = {
+                "zh_TW": f"⚠️ 你的伺服器 VIP 名額已滿（`{info['used']}/{info['limit']}`）。請先在舊伺服器執行 `/premium action:Deactivate` 釋放名額。\n已綁定伺服器：\n{bound_lines}",
+                "zh_CN": f"⚠️ 你的服务器 VIP 名额已满（`{info['used']}/{info['limit']}`）。请先在旧服务器执行 `/premium action:Deactivate` 释放名额。\n已绑定服务器：\n{bound_lines}",
+                "en_US": f"⚠️ All of your server VIP slots are in use (`{info['used']}/{info['limit']}`). Run `/premium action:Deactivate` in a previous server first.\nActivated servers:\n{bound_lines}",
+                "ja_JP": f"⚠️ サーバー VIP スロットの上限に達しています（`{info['used']}/{info['limit']}`）。先に旧サーバーで `/premium action:Deactivate` を実行してください。\n{bound_lines}",
+            }
+            return await interaction.followup.send(msgs.get(loc, msgs["en_US"]), ephemeral=True)
+
+        embed = discord.Embed(
+            title=bot.i18n.get("PATREON_TITLE", loc),
+            description=bot.i18n.get("PATREON_SECONDARY_DESC", loc),
+            color=0xf39c12,
+        )
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label=bot.i18n.get("PATREON_BTN_LABEL", loc), url=PATREON_URL, style=discord.ButtonStyle.link))
+        return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+    if act == "deactivate":
+        is_owner = await bot.is_owner(interaction.user)
+        ok, code = await ent.deactivate_guild(uid, gid, force=is_owner)
+        if ok:
+            msgs = {
+                "zh_TW": f"✅ 已釋放 **{gname}** 的伺服器 VIP 綁定，名額已歸還。",
+                "zh_CN": f"✅ 已释放 **{gname}** 的服务器 VIP 绑定，名额已归还。",
+                "en_US": f"✅ Deactivated server VIP for **{gname}**. Your slot has been freed.",
+                "ja_JP": f"✅ **{gname}** のサーバー VIP 設定を解除しました。",
+            }
+            return await interaction.followup.send(msgs.get(loc, msgs["en_US"]), ephemeral=True)
+        if code == "NOT_ACTIVATED":
+            msgs = {
+                "zh_TW": "ℹ️ 目前這個伺服器尚未啟用伺服器 VIP。",
+                "zh_CN": "ℹ️ 目前这个服务器尚未启用服务器 VIP。",
+                "en_US": "ℹ️ Server VIP is not currently active in this server.",
+                "ja_JP": "ℹ️ このサーバーでは現在サーバー VIP は有効化されていません。",
+            }
+            return await interaction.followup.send(msgs.get(loc, msgs["en_US"]), ephemeral=True)
+        msgs = {
+            "zh_TW": "❌ 只有原本啟用此伺服器的贊助者（或機器人擁有者）可以釋放名額。",
+            "zh_CN": "❌ 只有原本启用此服务器的赞助者（或机器人拥有者）可以释放名额。",
+            "en_US": "❌ Only the patron who activated this server (or the bot owner) can deactivate it.",
+            "ja_JP": "❌ 有効化した本人のみ解除できます。",
+        }
+        return await interaction.followup.send(msgs.get(loc, msgs["en_US"]), ephemeral=True)
+
+    # action == "status"
+    tier = await ent.get_patron_tier(uid)
+    slot_limit = await ent.get_user_slot_limit(uid)
+    user_guilds = ent.get_user_activated_guilds(uid)
+    guild_vip = await ent.is_guild_premium(gid)
+    guild_info = ent.get_guild_premium_info(gid)
+
+    tier_names = {
+        "zh_TW": {0: "免費會員", 1: "Patreon VIP 會員"},
+        "zh_CN": {0: "免费会员", 1: "Patreon VIP 会员"},
+        "en_US": {0: "Free Tier", 1: "Patreon VIP Member"},
+        "ja_JP": {0: "無料プラン", 1: "Patreon VIP メンバー"},
+    }
+    t_str = tier_names.get(loc, tier_names["en_US"]).get(1 if tier > 0 else 0, "Free")
+    if ent._is_gating_disabled():
+        guild_vip_str = bot.i18n.get("PREMIUM_GUILD_VIP_FREE", loc)
+    elif guild_vip and guild_info:
+        guild_vip_str = bot.i18n.get("PREMIUM_GUILD_VIP_BY", loc, user_id=guild_info.get("activated_by"))
+    elif guild_vip:
+        guild_vip_str = bot.i18n.get("PREMIUM_GUILD_VIP_ON", loc)
+    else:
+        guild_vip_str = bot.i18n.get("PREMIUM_GUILD_VIP_OFF", loc)
+
+    embed = discord.Embed(
+        title=bot.i18n.get("PREMIUM_STATUS_TITLE", loc),
+        color=0xf1c40f if (tier > 0 or guild_vip) else 0x95a5a6,
+    )
+    embed.add_field(
+        name=bot.i18n.get("PREMIUM_FIELD_PATRON", loc),
+        value=bot.i18n.get("PREMIUM_FIELD_PATRON_VALUE", loc, tier=t_str, used=len(user_guilds), limit=slot_limit),
+        inline=False,
+    )
+    embed.add_field(
+        name=bot.i18n.get("PREMIUM_FIELD_GUILD", loc, guild=gname)[:256],
+        value=guild_vip_str,
+        inline=False,
+    )
+    embed.add_field(
+        name=bot.i18n.get("PREMIUM_FIELD_PERKS", loc),
+        value=bot.i18n.get("PREMIUM_PERKS_DESC", loc, slots=ent.server_slots),
+        inline=False,
+    )
+    view = discord.utils.MISSING
+    if tier == 0 and not ent._is_gating_disabled():
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label=bot.i18n.get("PATREON_BTN_LABEL", loc), url=PATREON_URL, style=discord.ButtonStyle.link))
+    await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+
+@bot.tree.command(name="djrole", description=T("Set or clear the DJ role allowed to control playback", "cmd_djrole"))
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.describe(role=T("Role to assign as DJ (leave empty to disable DJ mode)", "arg_dj_role"))
+async def djrole_cmd(interaction: discord.Interaction, role: Optional[discord.Role] = None):
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    perms = getattr(interaction.user, "guild_permissions", None)
+    is_admin = bool(perms and (perms.administrator or perms.manage_guild))
+    is_owner = await bot.is_owner(interaction.user)
+    if not is_admin and not is_owner:
+        return await interaction.response.send_message(
+            bot.i18n.get("CMD_DJROLE_NO_PERM", loc),
+            ephemeral=True,
+        )
+
+    if role is None:
+        bot.update_guild_setting(interaction.guild_id, dj_role_id=0)
+        return await interaction.response.send_message(
+            bot.i18n.get("CMD_DJROLE_CLEARED", loc),
+            ephemeral=True,
+        )
+
+    bot.update_guild_setting(interaction.guild_id, dj_role_id=role.id)
+    await interaction.response.send_message(
+        bot.i18n.get("CMD_DJROLE_SET", loc, role=role.mention),
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 @bot.tree.command(name="shuffle", description=T("Shuffle the current playback queue", "cmd_shuffle"))
 @app_commands.guild_only()
@@ -1836,6 +2452,10 @@ async def clear(interaction: discord.Interaction):
 async def top(interaction: discord.Interaction, scope: Optional[app_commands.Choice[str]] = None):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     scope_val = scope.value if scope else "guild_month"
+    try:
+        await interaction.response.defer()
+    except (discord.NotFound, discord.HTTPException):
+        return
     stats = await bot.play_stats.get_top_stats(interaction.guild_id or 0, scope=scope_val)
 
     title_keys = {
@@ -1847,7 +2467,7 @@ async def top(interaction: discord.Interaction, scope: Optional[app_commands.Cho
     tracks = stats.get("tracks") or []
     if not tracks:
         embed = discord.Embed(title=title, description=bot.i18n.get("TOP_EMPTY", loc), color=0xf1c40f)
-        return await interaction.response.send_message(embed=embed)
+        return await interaction.followup.send(embed=embed)
 
     medals = ("🥇", "🥈", "🥉")
     lines = []
@@ -1881,35 +2501,86 @@ async def top(interaction: discord.Interaction, scope: Optional[app_commands.Cho
         )
 
     embed.set_footer(text=bot.i18n.get("TOP_FOOTER", loc, total=stats.get("total_plays", 0)))
-    await interaction.response.send_message(embed=embed)
+    await interaction.followup.send(embed=embed)
 
-STATE_FILE = os.path.join("/app/data" if os.path.exists("/app/data") else "data", "state_snapshot.json")
+STATE_FILE = os.path.join("/app/data" if os.path.exists("/app/data") else "data", f"state_snapshot{_INST_SUFFIX}.json")
+
+
+def peek_saved_lavalink_sessions(max_age_sec: float = 55.0) -> Dict[str, Dict[str, str]]:
+    if not os.path.exists(STATE_FILE):
+        return {}
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict) or raw.get("version") != 2:
+            return {}
+        saved_at = float(raw.get("saved_at") or 0.0)
+        if saved_at <= 0.0 or (time.time() - saved_at) > max_age_sec:
+            return {}
+        sessions = raw.get("lavalink_sessions")
+        return sessions if isinstance(sessions, dict) else {}
+    except Exception:
+        return {}
+
 
 def save_playback_state(bot_instance: commands.Bot):
-    state = {}
+    guilds_state: Dict[str, Any] = {}
     for guild_id, player in list(bot_instance.players.items()):
-        if player.voice_client and getattr(player.voice_client, "channel", None) and (player.current or player.queue):
+        if player.voice_client and getattr(player.voice_client, "channel", None) and (
+            player.current or player.queue or not getattr(player, "auto_disconnect", True)
+        ):
             elapsed = 0
             if (player.vc_is_playing() or player.vc_is_paused()) and player.track_start_time > 0:
                 elapsed = player.get_elapsed_seconds()
-            state[str(guild_id)] = {
+            panel_msg = getattr(player, "panel_message", None)
+            panel_ch = getattr(panel_msg, "channel", None) if panel_msg else None
+            vc_node = getattr(player.voice_client, "node", None)
+            guilds_state[str(guild_id)] = {
                 "voice_channel_id": player.voice_client.channel.id,
                 "text_channel_id": player.current_text_channel.id if player.current_text_channel else None,
-                "current": player.current_meta or player.current,
+                "panel_channel_id": panel_ch.id if panel_ch else None,
+                "panel_message_id": panel_msg.id if panel_msg else None,
+                "node_identifier": getattr(vc_node, "identifier", None),
+                "used_bridge": bool(getattr(player, "_current_used_bridge", False)),
+                "paused": bool(player.vc_is_paused()),
+                "active_playable_id": getattr(player, "_active_playable_id", None),
+                "current": dict(player.current) if isinstance(player.current, dict) else (
+                    dict(player.current_meta) if isinstance(player.current_meta, dict) else None
+                ),
+                "current_meta": dict(player.current_meta) if isinstance(player.current_meta, dict) else (
+                    dict(player.current) if isinstance(player.current, dict) else None
+                ),
                 "elapsed": elapsed,
                 "queue": list(player.queue),
+                "history": list(getattr(player, "history", []) or [])[-20:],
                 "volume": player.volume,
                 "loop_mode": player.loop_mode,
                 "autoplay": player.autoplay,
+                "auto_disconnect": getattr(player, "auto_disconnect", True),
+                "mode_247_enabled_by": getattr(player, "mode_247_enabled_by", None),
                 "current_eq": player.current_eq,
                 "eq_enabled_by": getattr(player, "eq_enabled_by", None),
+                "current_filter": getattr(player, "current_filter", "off"),
+                "filter_enabled_by": getattr(player, "filter_enabled_by", None),
             }
-    if state:
+
+    wl_mgr = getattr(bot_instance, "wavelink_manager", None)
+    lavalink_sessions = wl_mgr.get_active_sessions() if (wl_mgr and hasattr(wl_mgr, "get_active_sessions")) else {}
+    should_write = bool(guilds_state) or (
+        bool(getattr(bot_instance, "_hot_restart_requested", False)) and bool(lavalink_sessions)
+    )
+    if should_write:
+        payload = {
+            "version": 2,
+            "saved_at": time.time(),
+            "lavalink_sessions": lavalink_sessions,
+            "guilds": guilds_state,
+        }
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-            tmp_file = f"{STATE_FILE}.tmp"
+            tmp_file = f"{STATE_FILE}.tmp.{os.getpid()}"
             with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(state, f)
+                json.dump(payload, f)
             os.replace(tmp_file, STATE_FILE)
         except Exception:
             pass
@@ -1920,20 +2591,156 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
         return
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            state = json.load(f)
+            raw = json.load(f)
         os.remove(STATE_FILE)
     except Exception:
         return
 
+    if isinstance(raw, dict) and raw.get("version") == 2 and isinstance(raw.get("guilds"), dict):
+        state = raw["guilds"]
+    elif isinstance(raw, dict):
+        state = {k: v for k, v in raw.items() if str(k).isdigit() and isinstance(v, dict)}
+    else:
+        return
+
+    if not state:
+        return
+
+    live_players: Dict[int, tuple[Any, Any]] = {}
+    wl_mgr = getattr(bot_instance, "wavelink_manager", None)
+    if wl_mgr and wavelink is not None and hasattr(wl_mgr, "get_connected_nodes"):
+        for node in wl_mgr.get_connected_nodes():
+            try:
+                fetched = await asyncio.wait_for(node.fetch_players(), timeout=5.0)
+                for lp in fetched or ():
+                    live_players[int(lp.guild_id)] = (node, lp)
+            except Exception as exc:
+                logging.getLogger("discord.player").warning(
+                    "[HotRestart] fetch_players failed on node %s: %s",
+                    getattr(node, "identifier", "?"),
+                    exc,
+                )
+
     sem = asyncio.Semaphore(2)
 
     async def _restore_single_guild(guild_id_str, data, delay_seq: float):
-        await asyncio.sleep(delay_seq)
-        async with sem:
-            guild_id = int(guild_id_str)
-            guild = bot_instance.get_guild(guild_id)
-            if not guild:
+        guild_id = int(guild_id_str)
+        guild = bot_instance.get_guild(guild_id)
+        if not guild:
+            return
+
+        live_entry = live_players.get(guild_id)
+        if live_entry is not None and SafeWavelinkPlayer is not None:
+            node, lp = live_entry
+            lp_track = getattr(lp, "track", None)
+            lp_state = getattr(lp, "state", None)
+            lp_connected = bool(getattr(lp_state, "connected", False)) if lp_state is not None else False
+            lp_uri = str(getattr(lp_track, "uri", "") or "")
+            me_voice_ch = guild.me.voice.channel if (guild.me and guild.me.voice) else None
+            if (
+                lp_track is not None
+                and lp_connected
+                and not data.get("used_bridge")
+                and "/stream/" not in lp_uri
+                and me_voice_ch is not None
+            ):
+                player = bot_instance.get_player(guild_id)
+                if data.get("text_channel_id"):
+                    player.current_text_channel = guild.get_channel(data["text_channel_id"])
+
+                player.voice_client = SafeWavelinkPlayer.create_resumed(bot_instance, me_voice_ch, node, lp)
+                cur_dict = data.get("current") or data.get("current_meta")
+                meta_dict = data.get("current_meta") or data.get("current")
+                player.current = dict(cur_dict) if isinstance(cur_dict, dict) else None
+                player.current_meta = dict(meta_dict) if isinstance(meta_dict, dict) else None
+                player.last_played_meta = dict(player.current_meta) if isinstance(player.current_meta, dict) else None
+                player._active_playable_id = data.get("active_playable_id") or getattr(lp_track, "identifier", None)
+                player._current_used_bridge = False
+
+                pos_ms = int(getattr(lp_state, "position", 0) or 0) if lp_state is not None else 0
+                pos_sec = (pos_ms / 1000.0) if pos_ms > 0 else float(data.get("elapsed", 0) or 0.0)
+                is_paused = bool(getattr(lp, "paused", data.get("paused", False)))
+                now_ts = time.time()
+                player.track_start_time = now_ts - pos_sec
+                player.pause_time = now_ts if is_paused else 0.0
+
+                player.volume = data.get("volume", 1.0)
+                player.loop_mode = data.get("loop_mode", "off")
+                player.autoplay = data.get("autoplay", True)
+
+                saved_auto_dc = data.get("auto_disconnect", True)
+                saved_247_by = data.get("mode_247_enabled_by")
+                if not saved_auto_dc:
+                    is_247_patron = True
+                    if hasattr(bot_instance, "entitlement_manager"):
+                        if saved_247_by:
+                            is_247_patron = await bot_instance.entitlement_manager.can_use_247(int(saved_247_by), guild_id)
+                        else:
+                            is_247_patron = await bot_instance.entitlement_manager.is_guild_premium(guild_id)
+                    player.auto_disconnect = not is_247_patron
+                    player.mode_247_enabled_by = int(saved_247_by) if (is_247_patron and saved_247_by) else None
+                else:
+                    player.auto_disconnect = True
+                    player.mode_247_enabled_by = None
+
+                saved_eq = data.get("current_eq", "flat")
+                saved_eq_by = data.get("eq_enabled_by")
+                if saved_eq != "flat" and saved_eq in EQ_LABELS["zh_TW"]:
+                    is_eq_patron = True
+                    if hasattr(bot_instance, "entitlement_manager"):
+                        if saved_eq_by:
+                            is_eq_patron = await bot_instance.entitlement_manager.can_use_equalizer(int(saved_eq_by), guild_id)
+                        else:
+                            is_eq_patron = await bot_instance.entitlement_manager.is_guild_premium(guild_id)
+                    player.current_eq = saved_eq if is_eq_patron else "flat"
+                    player.eq_enabled_by = int(saved_eq_by) if (is_eq_patron and saved_eq_by) else None
+                    if not is_eq_patron:
+                        asyncio.create_task(player.apply_lavalink_eq("flat"))
+                else:
+                    player.current_eq = "flat"
+                    player.eq_enabled_by = None
+
+                saved_flt = data.get("current_filter", "off")
+                saved_flt_by = data.get("filter_enabled_by")
+                if saved_flt != "off" and saved_flt in FILTER_LABELS["zh_TW"]:
+                    is_flt_patron = True
+                    if hasattr(bot_instance, "entitlement_manager"):
+                        if saved_flt_by:
+                            is_flt_patron = await bot_instance.entitlement_manager.can_use_filter(int(saved_flt_by), guild_id)
+                        else:
+                            is_flt_patron = await bot_instance.entitlement_manager.is_guild_premium(guild_id)
+                    player.current_filter = saved_flt if is_flt_patron else "off"
+                    player.filter_enabled_by = int(saved_flt_by) if (is_flt_patron and saved_flt_by) else None
+                    if not is_flt_patron:
+                        asyncio.create_task(player.apply_lavalink_filter("off"))
+                else:
+                    player.current_filter = "off"
+                    player.filter_enabled_by = None
+
+                player.history = list(data.get("history", []))
+                async with player.lock:
+                    player.queue = list(data.get("queue", []))
+
+                panel_cid = data.get("panel_channel_id")
+                panel_mid = data.get("panel_message_id")
+                if panel_cid and panel_mid:
+                    panel_ch = guild.get_channel(int(panel_cid))
+                    if panel_ch is not None and hasattr(panel_ch, "get_partial_message"):
+                        player.panel_message = panel_ch.get_partial_message(int(panel_mid))
+                        asyncio.create_task(player.update_panel_inplace(force=True))
+
+                if player.auto_disconnect and hasattr(bot_instance, "voice_reaper") and me_voice_ch is not None:
+                    if bot_instance.voice_reaper.is_channel_empty(me_voice_ch):
+                        bot_instance.voice_reaper.schedule_reap(guild, lambda g: player._reap_empty_guild(g))
+
+                player._resumed_active_track = True
+                player.ensure_audio_task()
+                print(f"[HotRestart] Seamlessly resumed guild {guild_id} (0ms interruption)")
                 return
+
+        if delay_seq > 0:
+            await asyncio.sleep(delay_seq)
+        async with sem:
             v_channel = guild.get_channel(data.get("voice_channel_id"))
             if not v_channel:
                 return
@@ -1944,8 +2751,8 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
 
             try:
                 if not player.voice_client or not player.vc_is_connected():
-                    if getattr(bot_instance, "wavelink_manager", None) and bot_instance.wavelink_manager.is_connected() and wavelink is not None:
-                        wl_cls = SafeWavelinkPlayer or wavelink.Player
+                    if wl_mgr and wl_mgr.is_connected() and wavelink is not None:
+                        wl_cls = wl_mgr.make_player_cls()
                         player.voice_client = await asyncio.wait_for(
                             v_channel.connect(cls=wl_cls, self_deaf=True, timeout=10.0, reconnect=True),
                             timeout=10.0,
@@ -1972,15 +2779,35 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
             player.volume = data.get("volume", 1.0)
             player.loop_mode = data.get("loop_mode", "off")
             player.autoplay = data.get("autoplay", True)
+
+            saved_auto_dc = data.get("auto_disconnect", True)
+            saved_247_by = data.get("mode_247_enabled_by")
+            if not saved_auto_dc:
+                is_247_patron = True
+                if hasattr(bot_instance, "entitlement_manager"):
+                    if saved_247_by:
+                        is_247_patron = await bot_instance.entitlement_manager.can_use_247(int(saved_247_by), guild_id)
+                    else:
+                        is_247_patron = await bot_instance.entitlement_manager.is_guild_premium(guild_id)
+                player.auto_disconnect = not is_247_patron
+                player.mode_247_enabled_by = int(saved_247_by) if (is_247_patron and saved_247_by) else None
+            else:
+                player.auto_disconnect = True
+                player.mode_247_enabled_by = None
+
+            player.history = list(data.get("history", []))
             saved_eq = data.get("current_eq", "flat")
             saved_eq_by = data.get("eq_enabled_by")
             if saved_eq != "flat" and saved_eq in EQ_LABELS["zh_TW"]:
-                is_eq_patron = False
-                if saved_eq_by and hasattr(bot_instance, "entitlement_manager"):
-                    is_eq_patron = await bot_instance.entitlement_manager.can_use_equalizer(int(saved_eq_by))
+                is_eq_patron = True
+                if hasattr(bot_instance, "entitlement_manager"):
+                    if saved_eq_by:
+                        is_eq_patron = await bot_instance.entitlement_manager.can_use_equalizer(int(saved_eq_by), guild_id)
+                    else:
+                        is_eq_patron = await bot_instance.entitlement_manager.is_guild_premium(guild_id)
                 if is_eq_patron:
                     player.current_eq = saved_eq
-                    player.eq_enabled_by = int(saved_eq_by)
+                    player.eq_enabled_by = int(saved_eq_by) if saved_eq_by else None
                 else:
                     player.current_eq = "flat"
                     player.eq_enabled_by = None
@@ -1988,30 +2815,65 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
                 player.current_eq = "flat"
                 player.eq_enabled_by = None
 
+            saved_flt = data.get("current_filter", "off")
+            saved_flt_by = data.get("filter_enabled_by")
+            if saved_flt != "off" and saved_flt in FILTER_LABELS["zh_TW"]:
+                is_flt_patron = True
+                if hasattr(bot_instance, "entitlement_manager"):
+                    if saved_flt_by:
+                        is_flt_patron = await bot_instance.entitlement_manager.can_use_filter(int(saved_flt_by), guild_id)
+                    else:
+                        is_flt_patron = await bot_instance.entitlement_manager.is_guild_premium(guild_id)
+                if is_flt_patron:
+                    player.current_filter = saved_flt
+                    player.filter_enabled_by = int(saved_flt_by) if saved_flt_by else None
+                else:
+                    player.current_filter = "off"
+                    player.filter_enabled_by = None
+            else:
+                player.current_filter = "off"
+                player.filter_enabled_by = None
+
+            panel_cid = data.get("panel_channel_id")
+            panel_mid = data.get("panel_message_id")
+            if panel_cid and panel_mid:
+                panel_ch = guild.get_channel(int(panel_cid))
+                if panel_ch is not None and hasattr(panel_ch, "get_partial_message"):
+                    player.panel_message = panel_ch.get_partial_message(int(panel_mid))
+
             restored_queue = list(data.get("queue", []))
-            current_item = data.get("current")
+            current_item = data.get("current_meta") or data.get("current")
             if current_item:
+                current_copy = dict(current_item)
+                current_copy["_is_resumed_segment"] = True
+                if data.get("paused"):
+                    current_copy["_start_paused"] = True
                 seek_pos = data.get("elapsed", 0)
-                if seek_pos > 0:
-                    current_item["start_offset"] = seek_pos
-                restored_queue.insert(0, current_item)
+                if seek_pos > 0 and not current_copy.get("is_live"):
+                    current_copy["start_offset"] = seek_pos
+                restored_queue.insert(0, current_copy)
 
             async with player.lock:
                 player.queue = restored_queue
+            if player.auto_disconnect and hasattr(bot_instance, "voice_reaper") and getattr(player.voice_client, "channel", None):
+                if bot_instance.voice_reaper.is_channel_empty(player.voice_client.channel):
+                    bot_instance.voice_reaper.schedule_reap(guild, lambda g: player._reap_empty_guild(g))
             player.ensure_audio_task()
 
     tasks = [_restore_single_guild(gid, d, idx * delay_interval) for idx, (gid, d) in enumerate(state.items())]
     await asyncio.gather(*tasks, return_exceptions=True)
 
 async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
-    global GuildPlayer, QueuePaginator, UniversalResolver, EQ_LABELS, WavelinkManager, SafeWavelinkPlayer
+    global GuildPlayer, QueuePaginator, UniversalResolver, EQ_LABELS, FILTER_LABELS, WavelinkManager, SafeWavelinkPlayer, _has_dj_permission
     try:
         import importlib
+        import core.entitlement
         import core.wavelink_node
         import core.pot_manager
         import core.resolver
         import core.player
         bot_instance.i18n._load_locales()
+        importlib.reload(core.entitlement)
         importlib.reload(core.wavelink_node)
         importlib.reload(core.pot_manager)
         importlib.reload(core.resolver)
@@ -2022,10 +2884,22 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
         GuildPlayer = core.player.GuildPlayer
         QueuePaginator = core.player.QueuePaginator
         EQ_LABELS = core.player.EQ_LABELS
+        FILTER_LABELS = core.player.FILTER_LABELS
+        _has_dj_permission = core.player._has_dj_permission
+        if getattr(bot_instance, "entitlement_manager", None) is not None:
+            bot_instance.entitlement_manager.__class__ = core.entitlement.EntitlementManager
+            bot_instance.entitlement_manager.server_slots = max(1, core.entitlement._env_int("PATREON_SERVER_SLOTS", 3))
+            if not hasattr(bot_instance.entitlement_manager, "_file_asyncio_lock"):
+                bot_instance.entitlement_manager._file_asyncio_lock = asyncio.Lock()
+            if not hasattr(bot_instance.entitlement_manager, "_guilds_cache"):
+                bot_instance.entitlement_manager._guilds_cache = {}
+                bot_instance.entitlement_manager._guilds_mtime = -1.0
         if getattr(bot_instance, "wavelink_manager", None) is not None:
             bot_instance.wavelink_manager.__class__ = WavelinkManager
             if not hasattr(bot_instance.wavelink_manager, "_reconnect_task"):
                 bot_instance.wavelink_manager._reconnect_task = None
+            if not hasattr(bot_instance.wavelink_manager, "_connect_lock"):
+                bot_instance.wavelink_manager._connect_lock = asyncio.Lock()
         if getattr(bot_instance, "pot_manager", None) is not None:
             bot_instance.pot_manager.__class__ = core.pot_manager.PotTokenManager
         old_resolver = getattr(bot_instance, "resolver", None)
@@ -2055,6 +2929,16 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
                 p._panel_lock = asyncio.Lock()
             if not hasattr(p, "_seek_lock") or p._seek_lock is None:
                 p._seek_lock = asyncio.Lock()
+            if not hasattr(p, "_filter_lock") or p._filter_lock is None:
+                p._filter_lock = asyncio.Lock()
+            if not hasattr(p, "_vc_status_lock") or p._vc_status_lock is None:
+                p._vc_status_lock = asyncio.Lock()
+            if not hasattr(p, "_vc_status_gen"):
+                p._vc_status_gen = 0
+            if not hasattr(p, "_autoplay_paused"):
+                p._autoplay_paused = False
+            if not hasattr(p, "_track_stuck_pending_stop"):
+                p._track_stuck_pending_stop = False
             if not hasattr(p, "_active_playable_id"):
                 p._active_playable_id = None
             if not hasattr(p, "_pending_seek_pos"):
@@ -2062,6 +2946,18 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
                 p._pending_seek_at = 0.0
             if not hasattr(p, "_disconnected_since"):
                 p._disconnected_since = 0.0
+            if not hasattr(p, "_resumed_active_track"):
+                p._resumed_active_track = False
+            if not hasattr(p, "_current_used_bridge"):
+                p._current_used_bridge = False
+            if not hasattr(p, "current_filter"):
+                p.current_filter = "off"
+            if not hasattr(p, "filter_enabled_by"):
+                p.filter_enabled_by = None
+            if not hasattr(p, "_last_vc_status_key"):
+                p._last_vc_status_key = None
+            if not hasattr(p, "_vc_status_forbidden_until"):
+                p._vc_status_forbidden_until = {}
             if not hasattr(p, "_pre_resolved_cache") or p._pre_resolved_cache is None:
                 p._pre_resolved_cache = {}
             if not hasattr(p, "skip_votes") or p.skip_votes is None:
@@ -2087,6 +2983,23 @@ async def cmd_reload(ctx: commands.Context):
     status_msg = await ctx.send("Reloading core modules and locales...")
     success, msg = await perform_hot_reload(bot)
     await status_msg.edit(content=msg)
+
+
+def schedule_hot_restart(bot_instance: commands.Bot) -> None:
+    bot_instance._hot_restart_requested = True
+
+    async def _do_restart():
+        await asyncio.sleep(0.3)
+        await bot_instance.close()
+
+    asyncio.create_task(_do_restart())
+
+
+@bot.command(name="restart")
+@commands.is_owner()
+async def cmd_restart(ctx: commands.Context):
+    await ctx.send("Initiating zero-downtime hot restart (Lavalink voice sessions will be preserved)...")
+    schedule_hot_restart(bot)
 
 async def execute_server_broadcast(bot_instance: commands.Bot, message: str, title: str) -> tuple[int, int]:
     embed = discord.Embed(
@@ -2169,6 +3082,21 @@ if SUPPORT_GUILD_ID:
         await interaction.followup.send(msg, ephemeral=True)
 
     @bot.tree.command(
+        name="restart",
+        description=T("[Owner Only] Zero-downtime hot restart (preserves active playback)", "cmd_restart"),
+        guild=_support_guild_obj,
+    )
+    @app_commands.default_permissions(administrator=True)
+    async def _restart_command(interaction: discord.Interaction):
+        if not await bot.is_owner(interaction.user):
+            return await interaction.response.send_message("Only the bot owner can restart the bot.", ephemeral=True)
+        await interaction.response.send_message(
+            "正在執行零中斷完全熱重啟（語音與音樂將由 Lavalink 維持不斷線，Bot 約數秒內自動接回）...",
+            ephemeral=True,
+        )
+        schedule_hot_restart(bot)
+
+    @bot.tree.command(
         name="broadcast",
         description=T("[Owner Only] Broadcast an announcement to all servers", "cmd_broadcast"),
         guild=_support_guild_obj,
@@ -2187,15 +3115,7 @@ if SUPPORT_GUILD_ID:
 
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):
-        for env_path in (os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"), os.path.join(os.getcwd(), ".env")):
-            if os.path.isfile(env_path):
-                with open(env_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and not line.startswith("#") and "=" in line:
-                            k, v = line.split("=", 1)
-                            os.environ.setdefault(k.strip(), v.strip().strip("'\""))
-                break
+        _load_dotenv_early()
 
     token = os.getenv("DISCORD_TOKEN")
     if not token:
@@ -2215,3 +3135,5 @@ if __name__ == "__main__":
         except Exception:
             pass
     bot.run(token)
+    if getattr(bot, "_hot_restart_requested", False):
+        sys.exit(HOT_RESTART_EXIT_CODE)

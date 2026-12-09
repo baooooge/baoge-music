@@ -1,6 +1,9 @@
 import asyncio
+import logging
 from typing import Dict, Optional, Callable, Awaitable
 import discord
+
+logger = logging.getLogger("baoge.voice_reaper")
 
 REAP_TIMEOUT_SECONDS = 60.0
 
@@ -45,6 +48,8 @@ class VoiceReaper:
                 await disconnect_callback(guild)
             except asyncio.CancelledError:
                 pass
+            except Exception as exc:
+                logger.warning("VoiceReaper disconnect callback failed for guild %s: %s", guild_id, exc)
             finally:
                 if self._timers.get(guild_id) is asyncio.current_task():
                     self._timers.pop(guild_id, None)

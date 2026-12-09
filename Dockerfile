@@ -1,5 +1,7 @@
 FROM python:3.11-slim
 
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
 WORKDIR /app
 
 ENV PYTHONUNBUFFERED=1 \

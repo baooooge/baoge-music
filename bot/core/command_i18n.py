@@ -93,6 +93,21 @@ COMMAND_LOCALIZATIONS: Dict[str, Dict[discord.Locale, str]] = {
         discord.Locale.chinese: "切换 EQ 预设（切换会有少许延迟）",
         discord.Locale.japanese: "EQ プリセットを切替（反映に少し遅延があります）",
     },
+    "cmd_filter": {
+        discord.Locale.taiwan_chinese: "套用即時 DSP 音效濾鏡（VIP 專屬）",
+        discord.Locale.chinese: "应用实时 DSP 音效滤镜（VIP 专属）",
+        discord.Locale.japanese: "リアルタイム DSP エフェクトを適用（VIP 限定）",
+    },
+    "cmd_premium": {
+        discord.Locale.taiwan_chinese: "管理 Patreon VIP 伺服器名額與查詢特權狀態",
+        discord.Locale.chinese: "管理 Patreon VIP 服务器名额与查询特权状态",
+        discord.Locale.japanese: "Patreon VIP サーバースロット管理・特典状況の確認",
+    },
+    "cmd_djrole": {
+        discord.Locale.taiwan_chinese: "設定或取消播放控制專屬的 DJ 身分組",
+        discord.Locale.chinese: "设置或取消播放控制专属的 DJ 身份组",
+        discord.Locale.japanese: "再生操作を許可する DJ ロールを設定／解除",
+    },
     "cmd_shuffle": {
         discord.Locale.taiwan_chinese: "隨機打亂目前待播隊列",
         discord.Locale.chinese: "随机打乱当前待播队列",
@@ -122,6 +137,11 @@ COMMAND_LOCALIZATIONS: Dict[str, Dict[discord.Locale, str]] = {
         discord.Locale.taiwan_chinese: "[擁有者專用] 熱重載核心模組與語系",
         discord.Locale.chinese: "[拥有者专用] 热重载核心模块与语言",
         discord.Locale.japanese: "[オーナー専用] コアモジュールと翻訳を再読み込みします",
+    },
+    "cmd_restart": {
+        discord.Locale.taiwan_chinese: "[擁有者專用] 零中斷完全熱重啟（保留正在播放的音樂）",
+        discord.Locale.chinese: "[拥有者专用] 零中断完全热重启（保留正在播放的音乐）",
+        discord.Locale.japanese: "[オーナー専用] ゼロダウンタイム完全ホット再起動（再生中の音楽を維持）",
     },
     "cmd_broadcast": {
         discord.Locale.taiwan_chinese: "[擁有者專用] 向所有伺服器推播官方公告",
@@ -169,6 +189,21 @@ COMMAND_LOCALIZATIONS: Dict[str, Dict[discord.Locale, str]] = {
         discord.Locale.taiwan_chinese: "選擇音訊等化器預設效果",
         discord.Locale.chinese: "选择音频均衡器预设效果",
         discord.Locale.japanese: "イコライザーのプリセットを選択",
+    },
+    "arg_filter_preset": {
+        discord.Locale.taiwan_chinese: "選擇即時音效濾鏡",
+        discord.Locale.chinese: "选择实时音效滤镜",
+        discord.Locale.japanese: "オーディオエフェクトを選択",
+    },
+    "arg_premium_action": {
+        discord.Locale.taiwan_chinese: "選擇操作：查詢狀態、啟用本群 VIP 或釋放名額",
+        discord.Locale.chinese: "选择操作：查询状态、启用本群 VIP 或释放名额",
+        discord.Locale.japanese: "操作を選択：状態確認・サーバー VIP 有効化・解除",
+    },
+    "arg_dj_role": {
+        discord.Locale.taiwan_chinese: "要設為 DJ 的身分組（留空則關閉 DJ 權限限制）",
+        discord.Locale.chinese: "要设为 DJ 的身份组（留空则关闭 DJ 权限限制）",
+        discord.Locale.japanese: "DJ として設定するロール（空欄で DJ 制限を解除）",
     },
     "arg_mode": {
         discord.Locale.taiwan_chinese: "選擇循環播放模式",
@@ -276,6 +311,51 @@ COMMAND_LOCALIZATIONS: Dict[str, Dict[discord.Locale, str]] = {
         discord.Locale.taiwan_chinese: "關閉",
         discord.Locale.chinese: "关闭",
         discord.Locale.japanese: "オフ",
+    },
+    "choice_filter_off": {
+        discord.Locale.taiwan_chinese: "關閉濾鏡",
+        discord.Locale.chinese: "关闭滤镜",
+        discord.Locale.japanese: "オフ",
+    },
+    "choice_filter_nightcore": {
+        discord.Locale.taiwan_chinese: "Nightcore（加速升調）",
+        discord.Locale.chinese: "Nightcore（加速升调）",
+        discord.Locale.japanese: "Nightcore（高速・高音）",
+    },
+    "choice_filter_8d": {
+        discord.Locale.taiwan_chinese: "8D 環繞音效",
+        discord.Locale.chinese: "8D 环绕音效",
+        discord.Locale.japanese: "8D 立体音響",
+    },
+    "choice_filter_vaporwave": {
+        discord.Locale.taiwan_chinese: "Vaporwave（慢速降調）",
+        discord.Locale.chinese: "Vaporwave（慢速降调）",
+        discord.Locale.japanese: "Vaporwave（低速・低音）",
+    },
+    "choice_filter_karaoke": {
+        discord.Locale.taiwan_chinese: "Karaoke（KTV 消人聲）",
+        discord.Locale.chinese: "Karaoke（KTV 消人声）",
+        discord.Locale.japanese: "カラオケ（ボーカル除去）",
+    },
+    "choice_filter_lowpass": {
+        discord.Locale.taiwan_chinese: "柔和低通濾波",
+        discord.Locale.chinese: "柔和低通滤波",
+        discord.Locale.japanese: "ローパスフィルタ",
+    },
+    "choice_premium_status": {
+        discord.Locale.taiwan_chinese: "查詢狀態與額度",
+        discord.Locale.chinese: "查询状态与额度",
+        discord.Locale.japanese: "ステータスとスロット確認",
+    },
+    "choice_premium_activate": {
+        discord.Locale.taiwan_chinese: "啟用本伺服器全體 VIP",
+        discord.Locale.chinese: "启用本服务器全体 VIP",
+        discord.Locale.japanese: "このサーバーの VIP を有効化",
+    },
+    "choice_premium_deactivate": {
+        discord.Locale.taiwan_chinese: "釋放本伺服器 VIP 名額",
+        discord.Locale.chinese: "释放本服务器 VIP 名额",
+        discord.Locale.japanese: "このサーバーの VIP を解除",
     },
 }
 

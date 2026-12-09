@@ -3,6 +3,8 @@ services:
     build: .
     container_name: baoge-music
     restart: always
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ulimits:
       nofile:
         soft: 65535
@@ -20,21 +22,66 @@ services:
       - LAVALINK_URI=http://lavalink:2333
       - LAVALINK_PASSWORD=${LAVALINK_PASSWORD:-youshallnotpass}
       - AUDIO_BRIDGE_HOST=0.0.0.0
-      - AUDIO_BRIDGE_PUBLIC_URL=${AUDIO_BRIDGE_PUBLIC_URL:-http://baoge-music:8765}
+      - AUDIO_BRIDGE_PUBLIC_URL=http://baoge-music:8765
       - POT_ENABLED=${POT_ENABLED:-true}
-      - POT_PROVIDER_URL=${POT_PROVIDER_URL:-http://bgutil-provider:4416}
+      - POT_LAVALINK_PUSH_ENABLED=${POT_LAVALINK_PUSH_ENABLED:-true}
+      - POT_PROVIDER_URL=http://bgutil-provider:4416
       - POT_REFRESH_INTERVAL=${POT_REFRESH_INTERVAL:-14400}
+      - YT_PROXY=${YT_PROXY:-}
     depends_on:
       lavalink:
         condition: service_healthy
       bgutil-provider:
-        condition: service_started
+        condition: service_healthy
+
+  baoge-music-bot2:
+    build: .
+    container_name: baoge-music-bot2
+    profiles: ["bot2"]
+    restart: always
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+      - ./bot:/app/bot
+    env_file:
+      - .env.bot2
+    environment:
+      - TZ=Asia/Taipei
+      - PYTHONUNBUFFERED=1
+      - BOT_INSTANCE_ID=bot2
+      - LAVALINK_ENABLED=${LAVALINK_ENABLED:-true}
+      - LAVALINK_URI=http://lavalink:2333
+      - LAVALINK_PASSWORD=${LAVALINK_PASSWORD:-youshallnotpass}
+      - AUDIO_BRIDGE_HOST=0.0.0.0
+      - AUDIO_BRIDGE_PORT=8766
+      - AUDIO_BRIDGE_PUBLIC_URL=http://baoge-music-bot2:8766
+      - POT_ENABLED=true
+      - POT_LAVALINK_PUSH_ENABLED=false
+      - POT_PROVIDER_URL=http://bgutil-provider:4416
+      - YT_PROXY=${YT_PROXY:-}
+    depends_on:
+      lavalink:
+        condition: service_healthy
+      bgutil-provider:
+        condition: service_healthy
 
   bgutil-provider:
-    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
     container_name: baoge-pot-provider
     restart: always
     init: true
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4416/ping').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
     ports:
       - "127.0.0.1:4416:4416"
 
@@ -49,6 +96,7 @@ services:
     volumes:
       - ./lavalink/application.yml:/opt/Lavalink/application.yml:ro
       - ./data/lavalink/logs:/opt/Lavalink/logs
+      - lavalink-plugins:/opt/Lavalink/plugins
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/2333'"]
       interval: 5s
@@ -57,3 +105,6 @@ services:
       start_period: 15s
     ports:
       - "127.0.0.1:2333:2333"
+
+volumes:
+  lavalink-plugins:

@@ -1,8 +1,11 @@
 .env
 *.env
+.env.*
 !.env.example
+!.env.*.example
 
 cookies.txt
+cookies*.txt
 *.cookie
 *.cookies
 data/cookies.txt
@@ -29,12 +32,15 @@ logs/
 .vscode/
 *.sublime-project
 *.sublime-workspace
-.commands_hash
-bot/.commands_hash
+.commands_hash*
+bot/.commands_hash*
+.guild_cmds_cleared*
+bot/.guild_cmds_cleared*
 .DS_Store
 Thumbs.db
 
 lavalink/application.yml
+lavalink/application.*.yml
 !lavalink/application.example.yml
 lavalink/Lavalink.jar
 lavalink/plugins/
@@ -47,4 +53,10 @@ pot-provider/logs/
 ffmpeg.exe
 *.exe
 *.dll
+*.db
+*.db-wal
+*.db-shm
+*.part
+*.tmp
+*.lock
 backups/

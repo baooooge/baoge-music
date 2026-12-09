@@ -6,6 +6,7 @@ import re
 import gzip
 import time
 import threading
+import secrets
 import socket
 import ipaddress
 import shlex
@@ -39,6 +40,21 @@ _FALLBACK_TRANS_TABLE = str.maketrans({
     "关": "關", "现": "現", "点": "點", "词": "詞", "蓝": "藍",
     "黄": "黃", "红": "紅", "绿": "綠", "线": "線", "给": "給"
 })
+
+
+_YT_VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|/(?:shorts|embed|live)/)([0-9A-Za-z_-]{11})(?![0-9A-Za-z_-])")
+
+
+def _safe_to_duration_sec(val: Any, is_ms: bool = True) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if num <= 0:
+        return 0
+    return int(num / 1000.0) if is_ms else int(num)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -133,6 +149,32 @@ class UniversalResolver:
         except Exception:
             return False
 
+    @staticmethod
+    def _normalize_yt_proxy(raw: str) -> str:
+        val = (raw or "").strip()
+        if not val:
+            return ""
+        if any(c in val for c in ("\r", "\n", "\x00")) or any(c.isspace() for c in val):
+            print("[WARNING] Ignoring invalid YT_PROXY containing whitespace or control characters.")
+            return ""
+        try:
+            parsed = urllib.parse.urlparse(val)
+            scheme = parsed.scheme.lower()
+            if scheme not in ("http", "https", "socks4", "socks4a", "socks5", "socks5h") or not parsed.hostname:
+                print(f"[WARNING] Ignoring unsupported YT_PROXY value: {val}")
+                return ""
+            return val
+        except Exception:
+            print(f"[WARNING] Ignoring malformed YT_PROXY value: {val}")
+            return ""
+
+    @staticmethod
+    def _is_youtube_target(target: str) -> bool:
+        clean = (target or "").strip()
+        if not clean or not clean.startswith(("http://", "https://")):
+            return True
+        return _url_host_matches(clean, ("youtube.com", "youtu.be", "music.youtube.com", "googlevideo.com"))
+
     def _build_youtube_extractor_args(self, youtube_args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Build YouTube + PoToken extractor_args consistently across initial and retry yt-dlp options."""
         yt_merged = dict(youtube_args or {})
@@ -144,7 +186,39 @@ class UniversalResolver:
             "youtubepot-bgutilhttp": {"base_url": [self.pot_provider_url]},
         }
 
+    @staticmethod
+    def _load_dotenv_if_missing() -> None:
+        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        explicit = os.getenv("BOT_ENV_FILE", "").strip().strip("'\"")
+        candidates = []
+        if explicit:
+            if os.path.isabs(explicit):
+                candidates.append(explicit)
+            else:
+                candidates.append(os.path.join(project_root, explicit))
+                candidates.append(os.path.join(os.getcwd(), explicit))
+        candidates.extend([
+            os.path.join(project_root, ".env"),
+            "/app/.env",
+            os.path.join(os.getcwd(), ".env"),
+        ])
+        for env_path in candidates:
+            if os.path.isfile(env_path):
+                try:
+                    with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line and not line.startswith("#") and "=" in line:
+                                k, v = line.split("=", 1)
+                                k, v = k.strip(), v.strip().strip("'\"")
+                                if k not in os.environ:
+                                    os.environ[k] = v
+                except Exception:
+                    pass
+                break
+
     def __init__(self):
+        self._load_dotenv_if_missing()
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
@@ -164,6 +238,7 @@ class UniversalResolver:
         if not os.path.exists("/.dockerenv") and "://bgutil-provider:" in pot_url:
             pot_url = pot_url.replace("://bgutil-provider:", "://127.0.0.1:", 1)
         self.pot_provider_url = pot_url
+        self.yt_proxy = self._normalize_yt_proxy(os.getenv("YT_PROXY", ""))
 
         youtube_meta_extractor_args = self._build_youtube_extractor_args({
             "player_client": ["android", "ios", "mweb", "web"]
@@ -192,6 +267,8 @@ class UniversalResolver:
         }
         if cookie_path:
             self.ydl_opts_meta["cookiefile"] = cookie_path
+        if self.yt_proxy:
+            self.ydl_opts_meta["proxy"] = self.yt_proxy
 
         self.ydl_opts_stream = {
             "format": "bestaudio/ba/best[height<=720]/b",
@@ -211,6 +288,8 @@ class UniversalResolver:
         }
         if cookie_path:
             self.ydl_opts_stream["cookiefile"] = cookie_path
+        if self.yt_proxy:
+            self.ydl_opts_stream["proxy"] = self.yt_proxy
 
         self._pool_lock = threading.Lock()
         self._meta_pool = []
@@ -228,27 +307,6 @@ class UniversalResolver:
         self._preload_locks: Dict[str, asyncio.Lock] = {}
         self._sponsorblock_cache = OrderedDict()
 
-        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        possible_env_paths = [
-            os.path.join(project_root, ".env"),
-            "/app/.env",
-            os.path.join(os.getcwd(), ".env")
-        ]
-        for env_path in possible_env_paths:
-            if os.path.isfile(env_path):
-                try:
-                    with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
-                        for line in f:
-                            line = line.strip()
-                            if line and not line.startswith("#") and "=" in line:
-                                k, v = line.split("=", 1)
-                                k, v = k.strip(), v.strip().strip("'\"")
-                                if not os.environ.get(k):
-                                    os.environ[k] = v
-                except Exception:
-                    pass
-                break
-
         self.kkbox_client_id = os.getenv("KKBOX_CLIENT_ID", "")
         self.kkbox_client_secret = os.getenv("KKBOX_CLIENT_SECRET", "")
         self.kkbox_cookie = os.getenv("KKBOX_COOKIE", "")
@@ -260,6 +318,7 @@ class UniversalResolver:
         self._spotify_token_expiry = 0
         self.alert_callback = None
         self._cookie_rate_limited_until = 0.0
+        self._prefer_cookie_direct_until = 0.0
         self._last_bot_alert_time = 0.0
         self._bg_tasks: set = set()
         self._debug_logger = self._init_debug_logger()
@@ -270,11 +329,14 @@ class UniversalResolver:
             return logger
         logger.setLevel(logging.INFO)
         logger.propagate = False
+        inst_id = re.sub(r"[^a-zA-Z0-9_-]", "", os.getenv("BOT_INSTANCE_ID", "main").strip()).lower() or "main"
+        suffix = "" if inst_id in ("main", "default", "primary") else f"_{inst_id}"
+        log_name = f"spotify_debug{suffix}.log"
         project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         log_paths = [
-            os.path.join(project_root, "data", "spotify_debug.log"),
-            "/app/data/spotify_debug.log",
-            os.path.join(os.getcwd(), "data", "spotify_debug.log")
+            os.path.join(project_root, "data", log_name),
+            f"/app/data/{log_name}",
+            os.path.join(os.getcwd(), "data", log_name)
         ]
         for lp in log_paths:
             try:
@@ -353,14 +415,14 @@ class UniversalResolver:
 
     def _acquire_ydl_meta(self) -> yt_dlp.YoutubeDL:
         is_cookie_blocked = time.time() < self._cookie_rate_limited_until
-        with self._pool_lock:
-            if is_cookie_blocked:
-                opts = copy.deepcopy(self.ydl_opts_meta)
-                opts.pop("cookiefile", None)
-                return yt_dlp.YoutubeDL(opts)
-            if self._meta_pool:
-                return self._meta_pool.pop()
-        return yt_dlp.YoutubeDL(copy.deepcopy(self.ydl_opts_meta))
+        if not is_cookie_blocked:
+            with self._pool_lock:
+                if self._meta_pool:
+                    return self._meta_pool.pop()
+        opts = copy.deepcopy(self.ydl_opts_meta)
+        if is_cookie_blocked:
+            opts.pop("cookiefile", None)
+        return yt_dlp.YoutubeDL(opts)
 
     def _release_ydl_meta(self, ydl_inst: yt_dlp.YoutubeDL):
         if time.time() < self._cookie_rate_limited_until:
@@ -383,14 +445,14 @@ class UniversalResolver:
 
     def _acquire_ydl_stream(self) -> yt_dlp.YoutubeDL:
         is_cookie_blocked = time.time() < self._cookie_rate_limited_until
-        with self._pool_lock:
-            if is_cookie_blocked:
-                opts = copy.deepcopy(self.ydl_opts_stream)
-                opts.pop("cookiefile", None)
-                return yt_dlp.YoutubeDL(opts)
-            if self._stream_pool:
-                return self._stream_pool.pop()
-        return yt_dlp.YoutubeDL(copy.deepcopy(self.ydl_opts_stream))
+        if not is_cookie_blocked:
+            with self._pool_lock:
+                if self._stream_pool:
+                    return self._stream_pool.pop()
+        opts = copy.deepcopy(self.ydl_opts_stream)
+        if is_cookie_blocked:
+            opts.pop("cookiefile", None)
+        return yt_dlp.YoutubeDL(opts)
 
     def _release_ydl_stream(self, ydl_inst: yt_dlp.YoutubeDL):
         if time.time() < self._cookie_rate_limited_until:
@@ -560,17 +622,47 @@ class UniversalResolver:
             async with self._flight_lock:
                 self._in_flight_searches.pop(query, None)
 
+    async def _safe_get_raw(
+        self,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: float = 8.0,
+        max_redirects: int = 5,
+    ) -> tuple[Optional[int], bytes, str]:
+        session = await self.get_session()
+        curr = url
+        for _ in range(max(1, max_redirects)):
+            if not curr.startswith(("http://", "https://")) or not await self._is_safe_public_url(curr):
+                return None, b"", curr
+            async with session.get(
+                curr,
+                headers=headers,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as resp:
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("Location", "")
+                    if not loc:
+                        return resp.status, b"", curr
+                    curr = urllib.parse.urljoin(curr, loc)
+                    continue
+                raw = await resp.read()
+                return resp.status, raw, str(resp.url)
+        return None, b"", curr
+
     @staticmethod
     def _parse_iso8601_duration(val: Optional[str]) -> int:
         if not val or not isinstance(val, str):
             return 0
-        m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$", val.strip().upper())
-        if not m:
+        m = re.match(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$", val.strip().upper())
+        if not m or not any(m.groups()):
             return 0
-        hours = int(m.group(1) or 0)
-        minutes = int(m.group(2) or 0)
-        seconds = int(float(m.group(3) or 0))
-        total = hours * 3600 + minutes * 60 + seconds
+        days = int(m.group(1) or 0)
+        hours = int(m.group(2) or 0)
+        minutes = int(m.group(3) or 0)
+        seconds = int(float(m.group(4) or 0))
+        total = days * 86400 + hours * 3600 + minutes * 60 + seconds
         if total <= 0 or total > 86400 * 30:
             return 0
         return total
@@ -580,11 +672,10 @@ class UniversalResolver:
         if not _url_host_matches(clean_url, ("streetvoice.com",)) or not await self._is_safe_public_url(clean_url):
             return []
 
-        session = await self.get_session()
-        async with session.get(clean_url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-            if resp.status != 200:
-                return []
-            html = await resp.text()
+        status, raw_html, _ = await self._safe_get_raw(clean_url, timeout=8.0)
+        if status != 200 or not raw_html:
+            return []
+        html = raw_html.decode("utf-8", errors="ignore")
 
         soup = await self._parse_html(html)
 
@@ -749,11 +840,12 @@ class UniversalResolver:
                     async with session.get(a_url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
                         if resp.status == 200:
                             payload = await resp.json()
-                            for item in payload.get("data", []):
-                                name = item.get("name", "")
-                                artist = item.get("album", {}).get("artist", {}).get("name", "")
-                                dur_ms = item.get("duration", 0)
-                                exp_dur = int(dur_ms / 1000) if dur_ms > 0 else 0
+                            for item in (payload.get("data") or []):
+                                if not isinstance(item, dict):
+                                    continue
+                                name = (item.get("name") or "").strip()
+                                artist = ((item.get("album") or {}).get("artist") or {}).get("name") or ""
+                                exp_dur = _safe_to_duration_sec(item.get("duration"), is_ms=True)
                                 q = f"{name} {artist}".strip() if artist else name
                                 if q:
                                     results.append({
@@ -772,11 +864,12 @@ class UniversalResolver:
                 async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
                     if resp.status == 200:
                         payload = await resp.json()
-                        for item in payload.get("data", []):
-                            name = item.get("name", "")
-                            artist = item.get("album", {}).get("artist", {}).get("name", "")
-                            dur_ms = item.get("duration", 0)
-                            exp_dur = int(dur_ms / 1000) if dur_ms > 0 else 0
+                        for item in (payload.get("data") or []):
+                            if not isinstance(item, dict):
+                                continue
+                            name = (item.get("name") or "").strip()
+                            artist = ((item.get("album") or {}).get("artist") or {}).get("name") or ""
+                            exp_dur = _safe_to_duration_sec(item.get("duration"), is_ms=True)
                             q = f"{name} {artist}".strip() if artist else name
                             if q:
                                 results.append({
@@ -794,20 +887,20 @@ class UniversalResolver:
                 async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
                     if resp.status == 200:
                         item = await resp.json()
-                        name = item.get("name", "")
-                        artist = item.get("album", {}).get("artist", {}).get("name", "")
-                        dur_ms = item.get("duration", 0)
-                        exp_dur = int(dur_ms / 1000) if dur_ms > 0 else 0
-                        q = f"{name} {artist}".strip() if artist else name
-                        if q:
-                            return [{
-                                "title": q,
-                                "search_query": q,
-                                "webpage_url": clean_url,
-                                "expected_duration": exp_dur,
-                                "track_name": name,
-                                "artist_name": artist
-                            }]
+                        if isinstance(item, dict):
+                            name = (item.get("name") or "").strip()
+                            artist = ((item.get("album") or {}).get("artist") or {}).get("name") or ""
+                            exp_dur = _safe_to_duration_sec(item.get("duration"), is_ms=True)
+                            q = f"{name} {artist}".strip() if artist else name
+                            if q:
+                                return [{
+                                    "title": q,
+                                    "search_query": q,
+                                    "webpage_url": clean_url,
+                                    "expected_duration": exp_dur,
+                                    "track_name": name,
+                                    "artist_name": artist
+                                }]
         except Exception:
             pass
         return results
@@ -884,9 +977,11 @@ class UniversalResolver:
                                         async with session.get(a_url, headers={"Authorization": f"Bearer {token}", "User-Agent": self.headers["User-Agent"]}, timeout=aiohttp.ClientTimeout(total=5)) as api_resp:
                                             if api_resp.status == 200:
                                                 payload = await api_resp.json()
-                                                for it in payload.get("data", []):
-                                                    t_name = it.get("name", "").strip()
-                                                    t_art = it.get("album", {}).get("artist", {}).get("name", "").strip()
+                                                for it in (payload.get("data") or []):
+                                                    if not isinstance(it, dict):
+                                                        continue
+                                                    t_name = (it.get("name") or "").strip()
+                                                    t_art = (((it.get("album") or {}).get("artist") or {}).get("name") or "").strip()
                                                     q = f"{t_name} {t_art}".strip() if t_art else t_name
                                                     if q and q not in [r["title"] for r in results]:
                                                         results.append({"title": q, "search_query": q, "webpage_url": clean_url, "track_name": t_name, "artist_name": t_art})
@@ -1181,14 +1276,14 @@ class UniversalResolver:
 
         if _url_host_matches(url, ("spotify.link", "spotify.app.link")) and await self._is_safe_public_url(url):
             try:
-                async with session.get(url, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                    if _url_host_matches(str(resp.url), ("open.spotify.com", "spotify.com")):
-                        clean_url = str(resp.url).split("?")[0].strip()
+                _, _, final_url = await self._safe_get_raw(url, timeout=6.0, max_redirects=5)
+                if _url_host_matches(final_url, ("open.spotify.com", "spotify.com")):
+                    clean_url = final_url.split("?")[0].strip()
             except Exception:
                 pass
 
         match = re.search(
-            r"open\.spotify\.com/(?:intl-[a-zA-Z0-9_-]+/)?(?:user/[^/]+/)?(track|album|playlist|artist|episode|show)/([a-zA-Z0-9]+)",
+            r"(?:open\.)?spotify\.com/(?:intl-[a-zA-Z0-9_-]+/)?(?:user/[^/]+/)?(track|album|playlist|artist|episode|show)/([a-zA-Z0-9]+)",
             clean_url
         )
         if not match:
@@ -1200,7 +1295,7 @@ class UniversalResolver:
         embed_url = f"https://open.spotify.com/embed/{item_type}/{item_id}"
         self._debug_log(f"Processing Spotify item_type={item_type}, item_id={item_id}")
 
-        if self.spotify_client_id and self.spotify_client_secret and item_type in ("track", "album", "episode"):
+        if self.spotify_client_id and self.spotify_client_secret and item_type in ("track", "album", "episode", "playlist", "artist"):
             try:
                 api_tracks = await self._resolve_spotify_api(item_type, item_id, canonical_url)
                 if api_tracks:
@@ -1216,16 +1311,16 @@ class UniversalResolver:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Accept-Encoding": "gzip, deflate"
+            "Accept-Encoding": "gzip"
         }
 
         html = ""
         try:
-            async with session.get(embed_url, headers=spider_headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                if resp.status == 200:
-                    html = await resp.text()
-                else:
-                    self._debug_log(f"Embed HTTP status {resp.status} for {embed_url}")
+            status, raw_bytes, _ = await self._safe_get_raw(embed_url, headers=spider_headers, timeout=8.0)
+            if status == 200 and raw_bytes:
+                html = raw_bytes.decode("utf-8", errors="ignore")
+            elif status is not None:
+                self._debug_log(f"Embed HTTP status {status} for {embed_url}")
         except Exception as e:
             self._debug_log(f"Async fetch failed for {embed_url}: {e}")
 
@@ -1243,6 +1338,7 @@ class UniversalResolver:
             except Exception as e:
                 self._debug_log(f"Sync fallback fetch failed: {e}")
 
+        soup = None
         if html:
             soup = await self._parse_html(html)
             script = soup.find("script", id="__NEXT_DATA__")
@@ -1266,14 +1362,13 @@ class UniversalResolver:
                     if item_type in ("track", "episode"):
                         raw_title = (entity.get("name") or entity.get("title") or "").strip()
                         raw_title = unicodedata.normalize("NFKC", raw_title.replace("\xa0", " ")).strip()
-                        artist_list = [unicodedata.normalize("NFKC", a.get("name", "").replace("\xa0", " ")).strip() for a in entity.get("artists", []) if a.get("name")]
+                        artist_list = [unicodedata.normalize("NFKC", (a.get("name") or "").replace("\xa0", " ")).strip() for a in (entity.get("artists") or []) if isinstance(a, dict) and a.get("name")]
                         subtitle = unicodedata.normalize("NFKC", (entity.get("subtitle") or "").replace("\xa0", " ")).strip()
                         if not artist_list and subtitle:
                             artist_list = [subtitle]
                         primary_artist = artist_list[0] if artist_list else ""
                         all_artists = " ".join(artist_list)
-                        dur_ms = entity.get("duration_ms") or entity.get("duration") or 0
-                        exp_dur = int(dur_ms / 1000) if dur_ms > 0 else 0
+                        exp_dur = _safe_to_duration_sec(entity.get("duration_ms") or entity.get("duration"), is_ms=True)
                         if raw_title:
                             disp = f"{raw_title} - {all_artists}".strip(" -")
                             search_q = f"{raw_title} {primary_artist}".strip() if primary_artist else raw_title
@@ -1287,16 +1382,17 @@ class UniversalResolver:
                                 "artist_name": primary_artist
                             }]
                     elif item_type in ("album", "playlist", "artist", "show"):
-                        track_list = entity.get("trackList", [])[:100]
+                        track_list = (entity.get("trackList") or [])[:100]
                         meta_list = []
                         for t in track_list:
+                            if not isinstance(t, dict):
+                                continue
                             raw_t = (t.get("title") or t.get("name") or "").strip()
                             raw_t = unicodedata.normalize("NFKC", raw_t.replace("\xa0", " ")).strip()
                             raw_sub = (t.get("subtitle") or "").strip()
                             raw_sub = unicodedata.normalize("NFKC", raw_sub.replace("\xa0", " ")).strip()
                             primary_sub = raw_sub.split(",")[0].strip() if raw_sub else ""
-                            dur_ms = t.get("duration") or t.get("duration_ms") or 0
-                            exp_dur = int(dur_ms / 1000) if dur_ms > 0 else 0
+                            exp_dur = _safe_to_duration_sec(t.get("duration") or t.get("duration_ms"), is_ms=True)
                             if raw_t:
                                 disp = f"{raw_t} - {raw_sub}".strip(" -")
                                 search_q = f"{raw_t} {primary_sub}".strip() if primary_sub else raw_t
@@ -1313,21 +1409,6 @@ class UniversalResolver:
                             return meta_list
                 except Exception as e:
                     self._debug_log(f"JSON parsing error: {e}")
-
-            if item_type in ("track", "episode"):
-                links = soup.find_all("a")
-                link_texts = [a.get_text().strip() for a in links if a.get_text().strip()]
-                if len(link_texts) >= 2:
-                    dom_title = link_texts[0]
-                    dom_artist = link_texts[1]
-                    disp = f"{dom_title} - {dom_artist}".strip(" -")
-                    self._debug_log(f"DOM fallback extracted: {disp}")
-                    return [{
-                        "title": disp,
-                        "search_query": disp,
-                        "webpage_url": canonical_url,
-                        "expected_duration": 0
-                    }]
 
         try:
             oembed_url = f"https://open.spotify.com/oembed?url={urllib.parse.quote(canonical_url)}"
@@ -1346,8 +1427,22 @@ class UniversalResolver:
         except Exception as e:
             self._debug_log(f"oEmbed fallback failed: {e}")
 
-        if html:
-            soup = await self._parse_html(html)
+        if soup is not None:
+            if item_type in ("track", "episode"):
+                links = soup.find_all("a")
+                link_texts = [a.get_text().strip() for a in links if a.get_text().strip()]
+                if len(link_texts) >= 2:
+                    dom_title = link_texts[0]
+                    dom_artist = link_texts[1]
+                    disp = f"{dom_title} - {dom_artist}".strip(" -")
+                    self._debug_log(f"DOM fallback extracted: {disp}")
+                    return [{
+                        "title": disp,
+                        "search_query": disp,
+                        "webpage_url": canonical_url,
+                        "expected_duration": 0
+                    }]
+
             og_title = soup.find("meta", property="og:title")
             og_desc = soup.find("meta", property="og:description")
             if og_title and og_title.get("content"):
@@ -1372,12 +1467,11 @@ class UniversalResolver:
         target_id_m = re.search(r"[?&]i=(\d+)", unquoted_url)
         target_id = target_id_m.group(1) if target_id_m else None
 
-        session = await self.get_session()
         try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                if resp.status != 200:
-                    return []
-                html = await resp.text()
+            status, raw_html, _ = await self._safe_get_raw(url, timeout=8.0)
+            if status != 200 or not raw_html:
+                return []
+            html = raw_html.decode("utf-8", errors="ignore")
         except Exception:
             return []
 
@@ -1405,7 +1499,7 @@ class UniversalResolver:
                         elif isinstance(art_node, dict):
                             art_name = (art_node.get("name") or "").strip()
 
-                        dur_s = self._parse_iso_duration(node.get("duration", ""))
+                        dur_s = self._parse_iso8601_duration(node.get("duration", ""))
                         if s_name:
                             disp = f"{art_name} - {s_name}" if art_name else s_name
                             q = f"{art_name} {s_name}".strip() if art_name else s_name
@@ -1442,7 +1536,7 @@ class UniversalResolver:
                             elif isinstance(tr_art_node, dict):
                                 tr_art = (tr_art_node.get("name") or "").strip()
 
-                            tr_dur = self._parse_iso_duration(tr.get("duration", ""))
+                            tr_dur = self._parse_iso8601_duration(tr.get("duration", ""))
                             final_art = tr_art or album_artist
                             disp = f"{final_art} - {tr_name}" if final_art else tr_name
                             q = f"{final_art} {tr_name}".strip() if final_art else tr_name
@@ -1478,7 +1572,7 @@ class UniversalResolver:
                             if not isinstance(tr, dict):
                                 continue
                             tr_name = (tr.get("name") or "").strip()
-                            tr_dur = self._parse_iso_duration(tr.get("duration", ""))
+                            tr_dur = self._parse_iso8601_duration(tr.get("duration", ""))
                             if tr_name:
                                 disp = f"{group_art} - {tr_name}" if group_art else tr_name
                                 q = f"{group_art} {tr_name}".strip() if group_art else tr_name
@@ -1512,8 +1606,12 @@ class UniversalResolver:
 
                     artist_name = ""
                     for sec in sections:
+                        if not isinstance(sec, dict):
+                            continue
                         if sec.get("kind") == "artistDetailHeader" or sec.get("itemKind") == "artistDetailHeader":
-                            for it in sec.get("items", []):
+                            for it in (sec.get("items") or []):
+                                if not isinstance(it, dict):
+                                    continue
                                 artist_name = (it.get("title") or it.get("name") or "").strip()
                                 if artist_name:
                                     break
@@ -1522,9 +1620,15 @@ class UniversalResolver:
 
                     artist_tracks = []
                     for sec in sections:
-                        for it in sec.get("items", []):
-                            for tr in it.get("tracks", []):
-                                t_title = tr.get("title", "").strip()
+                        if not isinstance(sec, dict):
+                            continue
+                        for it in (sec.get("items") or []):
+                            if not isinstance(it, dict):
+                                continue
+                            for tr in (it.get("tracks") or []):
+                                if not isinstance(tr, dict):
+                                    continue
+                                t_title = (tr.get("title") or "").strip()
                                 t_id = str(tr.get("id", ""))
                                 if not t_title:
                                     continue
@@ -1627,63 +1731,65 @@ class UniversalResolver:
             target_url = url_match.group(0)
 
         if _url_host_matches(target_url, ("b23.tv",)) and await self._is_safe_public_url(target_url):
-            session = await self.get_session()
             try:
-                headers = {
+                bili_headers = {
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
                 }
-                async with session.get(target_url, allow_redirects=True, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    if resp.status == 200:
-                        body_sample = await resp.text()
-                        if '"code":-404' in body_sample or '"code": -404' in body_sample:
-                            return []
-                    if _url_host_matches(str(resp.url), ("bilibili.com", "b23.tv")):
-                        target_url = str(resp.url)
+                status, raw_body, final_url = await self._safe_get_raw(target_url, headers=bili_headers, timeout=5.0)
+                if status == 200 and raw_body:
+                    body_sample = raw_body.decode("utf-8", errors="ignore")
+                    if '"code":-404' in body_sample or '"code": -404' in body_sample:
+                        return []
+                if _url_host_matches(final_url, ("bilibili.com", "b23.tv")):
+                    target_url = final_url
             except Exception:
                 pass
 
         bv_match = re.search(r"(BV[0-9A-Za-z]{10})", target_url)
-        if not bv_match:
-            return []
-
-        bvid = bv_match.group(1)
-        video_page_url = f"https://www.bilibili.com/video/{bvid}/"
+        av_match = re.search(r"/(av\d+)", target_url, re.IGNORECASE) if not bv_match else None
+        bvid = bv_match.group(1) if bv_match else (av_match.group(1) if av_match else None)
+        p_match = re.search(r"[?&]p=(\d+)", target_url)
+        p_suffix = f"?p={p_match.group(1)}" if p_match else ""
+        if bvid:
+            video_page_url = f"https://www.bilibili.com/video/{bvid}/{p_suffix}"
+        else:
+            video_page_url = target_url
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
             "Referer": "https://www.bilibili.com/",
-            "Accept-Encoding": "gzip, deflate",
+            "Accept-Encoding": "gzip",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         }
 
-        session = await self.get_session()
         html = ""
         try:
-            async with session.get(video_page_url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                if resp.status == 200:
-                    raw = await resp.read()
-                    if raw[:2] == b"\x1f\x8b":
-                        html = gzip.decompress(raw).decode("utf-8", errors="ignore")
-                    else:
-                        html = raw.decode("utf-8", errors="ignore")
+            status, raw, _ = await self._safe_get_raw(video_page_url, headers=headers, timeout=8.0)
+            if status == 200 and raw:
+                if raw[:2] == b"\x1f\x8b":
+                    html = gzip.decompress(raw).decode("utf-8", errors="ignore")
+                else:
+                    html = raw.decode("utf-8", errors="ignore")
         except Exception:
             pass
 
         if html:
-            m = re.search(r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\});", html)
+            m = re.search(r"window\.__INITIAL_STATE__\s*=\s*\{", html)
             if m:
                 try:
-                    state = json.loads(m.group(1))
+                    brace_idx = m.end() - 1
+                    state, _ = json.JSONDecoder().raw_decode(html, brace_idx)
                     video_data = state.get("videoData") or {}
+                    bvid_resolved = video_data.get("bvid") or bvid or ""
                     results = []
 
                     ugc_season = video_data.get("ugc_season") or {}
                     if ugc_season and "sections" in ugc_season:
                         all_eps = []
                         owner_name = (video_data.get("owner") or {}).get("name", "Bilibili")
-                        for sec in ugc_season.get("sections", []):
-                            for ep in sec.get("episodes", []):
-                                ep_bvid = ep.get("bvid") or bvid
+                        for sec in (ugc_season.get("sections") or []):
+                            for ep in (sec.get("episodes") or []):
+                                ep_bvid = ep.get("bvid") or bvid_resolved
                                 ep_title = ep.get("title") or video_data.get("title") or "Bilibili Track"
                                 ep_url = f"https://www.bilibili.com/video/{ep_bvid}/"
                                 ep_arc = ep.get("arc") or {}
@@ -1697,29 +1803,28 @@ class UniversalResolver:
                                     "webpage_url": ep_url
                                 })
                         if all_eps:
-                            target_idx = next((i for i, item in enumerate(all_eps) if item["id"] == bvid), 0)
+                            target_idx = next((i for i, item in enumerate(all_eps) if item["id"] == bvid_resolved), 0)
                             ordered_eps = all_eps[target_idx:] + all_eps[:target_idx]
                             return ordered_eps[:100]
 
-                    pages = video_data.get("pages", [])
-                    if len(pages) > 1:
+                    pages = video_data.get("pages") or []
+                    if len(pages) > 1 and bvid_resolved:
                         all_pages = []
                         for p in pages:
                             p_num = p.get("page", 1)
                             p_title = p.get("part") or f"{video_data.get('title')} P{p_num}"
-                            p_url = f"https://www.bilibili.com/video/{bvid}/?p={p_num}"
+                            p_url = f"https://www.bilibili.com/video/{bvid_resolved}/?p={p_num}"
                             all_pages.append({
                                 "title": p_title,
                                 "search_query": p_url,
-                                "id": f"{bvid}_p{p_num}",
+                                "id": f"{bvid_resolved}_p{p_num}",
                                 "duration": int(p.get("duration") or 0),
-                                "uploader": video_data.get("owner", {}).get("name", "Bilibili"),
+                                "uploader": (video_data.get("owner") or {}).get("name", "Bilibili"),
                                 "thumbnail": video_data.get("pic") or "",
                                 "webpage_url": p_url,
                                 "_p_num": p_num
                             })
                         if all_pages:
-                            p_match = re.search(r"[?&]p=(\d+)", target_url)
                             target_p = int(p_match.group(1)) if p_match else 1
                             target_idx = next((i for i, item in enumerate(all_pages) if item.get("_p_num") == target_p), 0)
                             ordered_pages = all_pages[target_idx:] + all_pages[:target_idx]
@@ -1731,9 +1836,9 @@ class UniversalResolver:
                     return [{
                         "title": single_title,
                         "search_query": video_page_url,
-                        "id": bvid,
+                        "id": bvid_resolved or None,
                         "duration": int(video_data.get("duration") or 0),
-                        "uploader": video_data.get("owner", {}).get("name", "Bilibili"),
+                        "uploader": (video_data.get("owner") or {}).get("name", "Bilibili"),
                         "thumbnail": video_data.get("pic") or "",
                         "webpage_url": video_page_url
                     }]
@@ -1744,7 +1849,7 @@ class UniversalResolver:
                 soup = await self._parse_html(html)
                 og_title = soup.find("meta", property="og:title")
                 if og_title and og_title.get("content"):
-                    t_str = og_title["content"].split("_哔哩哔哩")[0].strip()
+                    t_str = re.split(r"_(?:哔哩哔哩|嗶哩嗶哩|bilibili)", og_title["content"], maxsplit=1, flags=re.IGNORECASE)[0].strip()
                     og_pic = soup.find("meta", property="og:image")
                     pic_url = og_pic.get("content", "") if og_pic else ""
                     author_meta = soup.find("meta", attrs={"name": "author"})
@@ -1763,6 +1868,7 @@ class UniversalResolver:
 
         loop = asyncio.get_running_loop()
         opts = dict(self.ydl_opts_meta)
+        opts.pop("proxy", None)
         opts["http_headers"] = {
             **self.headers,
             "Referer": "https://www.bilibili.com/",
@@ -1782,7 +1888,7 @@ class UniversalResolver:
                 return [{
                     "title": info.get("title", "Bilibili Track"),
                     "search_query": video_page_url,
-                    "id": bvid,
+                    "id": info.get("id") or bvid,
                     "duration": int(info.get("duration") or 0),
                     "uploader": info.get("uploader", "Bilibili"),
                     "thumbnail": info.get("thumbnail") or "",
@@ -1792,30 +1898,6 @@ class UniversalResolver:
             pass
 
         return []
-
-    _TRANS_TABLE = str.maketrans({
-        "喜": "喜", "欢": "歡", "酱": "醬", "单": "單", "发": "發",
-        "行": "行", "輯": "輯", "辑": "輯", "选": "選", "選": "選",
-        "听": "聽", "爱": "愛", "宝": "寶", "国": "國", "语": "語",
-        "乐": "樂", "响": "響", "声": "聲", "录": "錄", "风": "風",
-        "华": "華", "恋": "戀", "伤": "傷", "梦": "夢", "话": "話",
-        "传": "傳", "变": "變", "专": "專", "编": "編", "续": "續",
-        "独": "獨", "绝": "絕", "剧": "劇", "门": "門", "间": "間",
-        "关": "關", "现": "現", "点": "點", "词": "詞", "蓝": "藍",
-        "黄": "黃", "红": "紅", "绿": "綠", "线": "線", "给": "給"
-    })
-
-    @staticmethod
-    def _parse_iso_duration(dur_str: str) -> int:
-        if not dur_str or not isinstance(dur_str, str):
-            return 0
-        m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", dur_str.strip(), re.I)
-        if m:
-            hours = int(m.group(1) or 0)
-            minutes = int(m.group(2) or 0)
-            seconds = int(m.group(3) or 0)
-            return hours * 3600 + minutes * 60 + seconds
-        return 0
 
     @staticmethod
     def _kw_hit(kw: str, text: str) -> bool:
@@ -2059,7 +2141,7 @@ class UniversalResolver:
             "\u7d14\u4eab", "\u7d14\u97f3\u6a02", "\u4f34\u594f", "\u5408\u96c6",
             "\u76e4\u9ede", "\u7cbe\u9078", "\u7ffb\u5531", "\u6539\u7de8",
             "\u65e5\u63a8", "\u6b4c\u55ae", "\u6b4c\u5355", "\u7cbe\u9009", "\u5408\u8f91",
-            "\u65e0\u635f", "\u79c1\u85cf", "\u5408\u96c6", "lawpj", "1 hour", "10 hours", "loop",
+            "\u65e0\u635f", "\u79c1\u85cf", "lawpj", "1 hour", "10 hours", "loop",
             "compilation", "greatest hits", "full album", "album mix", "\u4e32\u71d2", "\u4e32\u70e7"
         ]
         for sk in spam_keywords:
@@ -2104,7 +2186,10 @@ class UniversalResolver:
         if is_url and not await self._is_safe_public_url(query):
             return []
         is_bili = _url_host_matches(query, ("bilibili.com", "b23.tv"))
+        use_yt_proxy = bool(self.yt_proxy and (not is_url or self._is_youtube_target(query)))
         opts = dict(self.ydl_opts_meta)
+        if not use_yt_proxy:
+            opts.pop("proxy", None)
 
         if is_bili:
             opts["http_headers"] = {
@@ -2113,13 +2198,29 @@ class UniversalResolver:
                 "Origin": "https://www.bilibili.com"
             }
 
-        def _extract(target_query, custom_playlistend: Optional[int] = None):
+        def _run_extract_with_ydl(ydl_opts, t_query):
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                return ydl.extract_info(t_query, download=False)
+
+        def _extract_initial(target_query, custom_playlistend: Optional[int] = None):
             if is_bili:
                 try:
-                    with yt_dlp.YoutubeDL(opts) as ydl:
-                        return ydl.extract_info(target_query, download=False)
+                    return _run_extract_with_ydl(opts, target_query), ""
                 except Exception:
-                    return None
+                    return None, ""
+            if self.yt_proxy and not use_yt_proxy:
+                non_yt_opts = copy.deepcopy(opts)
+                cap_logger = _YtdlCaptureLogger()
+                non_yt_opts["logger"] = cap_logger
+                if custom_playlistend is not None:
+                    non_yt_opts["playlistend"] = custom_playlistend
+                try:
+                    res_info = _run_extract_with_ydl(non_yt_opts, target_query)
+                    if res_info is None and cap_logger.errors:
+                        raise yt_dlp.utils.DownloadError(" | ".join(cap_logger.errors))
+                    return res_info, ""
+                except Exception as ex:
+                    return None, (str(ex) + " " + " ".join(cap_logger.errors)).lower()
             ydl_inst = self._acquire_ydl_meta()
             cap_logger = _YtdlCaptureLogger()
             old_logger = ydl_inst.params.get("logger")
@@ -2131,56 +2232,70 @@ class UniversalResolver:
                 res_info = ydl_inst.extract_info(target_query, download=False)
                 if res_info is None and cap_logger.errors:
                     raise yt_dlp.utils.DownloadError(" | ".join(cap_logger.errors))
-                return res_info
+                return res_info, ""
             except Exception as ex:
                 err_msg = (str(ex) + " " + " ".join(cap_logger.errors)).lower()
-                is_bot_or_limit = any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"])
-                if is_bot_or_limit:
-                    self._cookie_rate_limited_until = time.time() + 1800
-                    self._emit_bot_alert("YouTube bot/rate-limit triggered. Falling back to cookieless extraction; check cookies.txt.")
-                try:
-                    retry_opts = copy.deepcopy(self.ydl_opts_meta)
-                    retry_opts.pop("cookiefile", None)
-                    if custom_playlistend is not None:
-                        retry_opts["playlistend"] = custom_playlistend
-                    retry_opts["source_address"] = "0.0.0.0"
-                    retry_opts["extractor_args"] = self._build_youtube_extractor_args({
-                        "player_client": ["android", "ios", "mweb", "web"]
-                    })
-                    with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
-                        return ydl_retry.extract_info(target_query, download=False)
-                except Exception:
-                    pass
-                if "confirm your age" in err_msg or "sign in" in err_msg or "format is not available" in err_msg or "requested format" in err_msg:
-                    try:
-                        retry_opts = copy.deepcopy(opts)
-                        retry_opts.pop("cookiefile", None)
-                        if custom_playlistend is not None:
-                            retry_opts["playlistend"] = custom_playlistend
-                        retry_opts["source_address"] = "0.0.0.0"
-                        retry_opts["format"] = "best/ba/b"
-                        retry_opts["extractor_args"] = self._build_youtube_extractor_args({
-                            "player_client": ["tv_embedded", "tv", "android"]
-                        })
-                        with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
-                            return ydl_retry.extract_info(target_query, download=False)
-                    except Exception:
-                        return None
-                return None
+                return None, err_msg
             finally:
                 ydl_inst.params["logger"] = old_logger
                 ydl_inst.params["playlistend"] = old_playlistend
                 self._release_ydl_meta(ydl_inst)
 
         async def _safe_extract(target_query: str, custom_playlistend: Optional[int] = None):
-            async with self._extract_semaphore:
-                try:
-                    return await asyncio.wait_for(
-                        loop.run_in_executor(self.executor, lambda: _extract(target_query, custom_playlistend)),
-                        timeout=25.0,
-                    )
-                except Exception:
+            deadline = time.monotonic() + 25.0
+
+            async def _run_step(fn):
+                rem = deadline - time.monotonic()
+                if rem <= 1.0:
                     return None
+                async with self._extract_semaphore:
+                    return await asyncio.wait_for(loop.run_in_executor(self.executor, fn), timeout=rem)
+
+            try:
+                had_cookie = bool(self.cookie_path and time.time() >= self._cookie_rate_limited_until)
+                res_info, err_msg = await _run_step(lambda: _extract_initial(target_query, custom_playlistend))
+                if res_info is not None:
+                    return res_info
+                is_bot_or_limit = any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"])
+                if is_bot_or_limit and had_cookie:
+                    self._cookie_rate_limited_until = time.time() + 1800
+                    self._emit_bot_alert("YouTube bot/rate-limit triggered. Falling back to cookieless extraction; check cookies.txt.")
+                if not is_bili and had_cookie:
+                    retry_opts = copy.deepcopy(self.ydl_opts_meta)
+                    retry_opts.pop("cookiefile", None)
+                    if not use_yt_proxy:
+                        retry_opts.pop("proxy", None)
+                    if custom_playlistend is not None:
+                        retry_opts["playlistend"] = custom_playlistend
+                    retry_opts["source_address"] = "0.0.0.0"
+                    retry_opts["extractor_args"] = self._build_youtube_extractor_args({
+                        "player_client": ["android", "ios", "mweb", "web"]
+                    })
+                    try:
+                        res_cookieless = await _run_step(lambda: _run_extract_with_ydl(retry_opts, target_query))
+                        if res_cookieless is not None:
+                            return res_cookieless
+                    except Exception:
+                        pass
+                if not is_bili and ("confirm your age" in err_msg or "sign in" in err_msg or "format is not available" in err_msg or "requested format" in err_msg):
+                    tv_opts = copy.deepcopy(opts)
+                    tv_opts.pop("cookiefile", None)
+                    if not use_yt_proxy:
+                        tv_opts.pop("proxy", None)
+                    if custom_playlistend is not None:
+                        tv_opts["playlistend"] = custom_playlistend
+                    tv_opts["source_address"] = "0.0.0.0"
+                    tv_opts["format"] = "bestaudio/ba/best[height<=720]/best/b"
+                    tv_opts["extractor_args"] = self._build_youtube_extractor_args({
+                        "player_client": ["tv_embedded", "tv", "android"]
+                    })
+                    try:
+                        return await _run_step(lambda: _run_extract_with_ydl(tv_opts, target_query))
+                    except Exception:
+                        return None
+                return None
+            except Exception:
+                return None
 
         is_yt_mix = is_url and bool(re.search(r"[?&]list=(?:RD|UL)[0-9A-Za-z_-]+", query))
         target_playlistend = 25 if is_yt_mix else None
@@ -2192,8 +2307,8 @@ class UniversalResolver:
                 if preload_stream and not re.search(r"[?&]list=", query):
                     self._spawn_bg_task(self.get_live_stream(query))
                 info = await _safe_extract(query, target_playlistend)
-                if not info or ("entries" in info and not info.get("entries")):
-                    v_match = re.search(r"(?:v=|youtu\.be/|/(?:shorts|embed|live)/)([0-9A-Za-z_-]{11})(?![0-9A-Za-z_-])", query)
+                if not info or ("entries" in info and not any(info.get("entries") or [])):
+                    v_match = _YT_VIDEO_ID_RE.search(query)
                     if v_match:
                         single_url = f"https://www.youtube.com/watch?v={v_match.group(1)}"
                         if single_url != query:
@@ -2205,10 +2320,10 @@ class UniversalResolver:
                 info = await _safe_extract(search_target, 8)
 
             if not info:
-                if is_url and ("youtube.com" in query or "youtu.be" in query):
+                if is_url and _url_host_matches(query, ("youtube.com", "youtu.be")):
                     fallback_title = await self._fetch_title_from_oembed(query)
                     if fallback_title:
-                        v_match = re.search(r"(?:v=|youtu\.be/)([0-9A-Za-z_-]{11})", query)
+                        v_match = _YT_VIDEO_ID_RE.search(query)
                         vid_id = v_match.group(1) if v_match else None
                         return [{
                             "title": fallback_title,
@@ -2322,13 +2437,25 @@ class UniversalResolver:
                     entries = entries[target_idx:] + entries[:target_idx]
 
             results = []
+            info_extractor = str(info.get("extractor_key") or info.get("extractor") or "").lower()
             for item in entries[:100]:
-                vid_id = item.get("id", "")
+                vid_id = str(item.get("id") or "")
                 web_url = item.get("webpage_url") or item.get("url") or query
+                item_ie = str(item.get("ie_key") or item.get("extractor_key") or info_extractor).lower()
+                is_yt_entry = (
+                    (not is_bili)
+                    and bool(vid_id)
+                    and bool(re.match(r"^[0-9A-Za-z_-]{11}$", vid_id))
+                    and (
+                        item_ie.startswith("youtube")
+                        or _url_host_matches(str(web_url), ("youtube.com", "youtu.be"))
+                        or (not is_url)
+                    )
+                )
 
                 if is_bili:
-                    target = web_url if web_url.startswith("http") else f"https://www.bilibili.com/video/{vid_id}"
-                elif vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)):
+                    target = web_url if str(web_url).startswith(("http://", "https://")) else f"https://www.bilibili.com/video/{vid_id}"
+                elif is_yt_entry:
                     target = f"https://www.youtube.com/watch?v={vid_id}"
                 else:
                     target = web_url
@@ -2336,7 +2463,7 @@ class UniversalResolver:
                 results.append({
                     "title": item.get("title", "Unknown"),
                     "search_query": target,
-                    "id": vid_id if re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)) else None,
+                    "id": vid_id if is_yt_entry else None,
                     "duration": int(item.get("duration") or 0),
                     "uploader": item.get("uploader", "Unknown"),
                     "thumbnail": item.get("thumbnail") or "",
@@ -2344,28 +2471,39 @@ class UniversalResolver:
                 })
             return results
         except Exception as e:
-            err_str = str(e)
-            if "confirm you're not a bot" in err_str.lower() or "sign in" in err_str.lower():
-                print("[WARNING] YouTube bot detection triggered. Cookies may be missing or expired in /app/data/cookies.txt!")
-                if self.alert_callback:
-                    try:
-                        self.alert_callback("YouTube bot detection triggered (Sign in to confirm you're not a bot). Cookies may be missing or expired in `/app/data/cookies.txt`.")
-                    except Exception:
-                        pass
+            err_str = str(e).lower()
+            if "confirm you're not a bot" in err_str or "sign in" in err_str:
+                self._emit_bot_alert("YouTube bot detection triggered (Sign in to confirm you're not a bot). Cookies may be missing or expired in cookies.txt.")
             return []
+
+    def get_cached_sponsorblock_offset(self, video_id: str) -> Optional[float]:
+        key = str(video_id or "")
+        val = self._sponsorblock_cache.get(key)
+        if val is None:
+            return None
+        if isinstance(val, tuple) and len(val) == 2:
+            ts, off = val
+            if (time.time() - float(ts)) > 86400.0:
+                self._sponsorblock_cache.pop(key, None)
+                return None
+            return float(off)
+        return float(val)
 
     async def _fetch_sponsorblock_offset(self, video_id: str) -> float:
         if not video_id or not re.match(r"^[0-9A-Za-z_-]{11}$", str(video_id)):
             return 0.0
-        if video_id in self._sponsorblock_cache:
-            return self._sponsorblock_cache[video_id]
+        cached = self.get_cached_sponsorblock_offset(video_id)
+        if cached is not None:
+            return cached
 
         url = f"https://sponsor.ajay.app/api/skipSegments?videoID={video_id}&categories=[\"music_offtopic\",\"intro\",\"preview\",\"filler\"]"
         offset = 0.0
+        should_cache = False
         try:
             session = await self.get_session()
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=0.8)) as resp:
                 if resp.status == 200:
+                    should_cache = True
                     segments = await resp.json()
                     sorted_segs = sorted(
                         [s.get("segment", []) for s in segments if len(s.get("segment", [])) == 2],
@@ -2377,12 +2515,15 @@ class UniversalResolver:
                             curr_pos = float(end)
                     if curr_pos >= 3.0:
                         offset = curr_pos
+                elif resp.status == 404:
+                    should_cache = True
         except Exception:
             pass
 
-        if len(self._sponsorblock_cache) > 2000:
-            self._sponsorblock_cache.popitem(last=False)
-        self._sponsorblock_cache[video_id] = offset
+        if should_cache:
+            if len(self._sponsorblock_cache) > 2000:
+                self._sponsorblock_cache.popitem(last=False)
+            self._sponsorblock_cache[video_id] = (time.time(), offset)
         return offset
 
     async def get_youtube_direct_stream(
@@ -2428,70 +2569,102 @@ class UniversalResolver:
         try:
             loop = asyncio.get_running_loop()
 
-            def _extract_direct() -> Optional[Dict[str, Any]]:
-                default_strategy = {
+            def _extract_strategy(opts: Dict[str, Any]) -> tuple[Optional[Dict[str, Any]], str]:
+                cap_logger = _YtdlCaptureLogger()
+                run_opts = dict(opts)
+                run_opts["logger"] = cap_logger
+                try:
+                    with yt_dlp.YoutubeDL(run_opts) as ydl:
+                        res = ydl.extract_info(clean_target, download=False)
+                    if res and "entries" in res and res["entries"]:
+                        entries = [e for e in res["entries"] if e]
+                        res = entries[0] if entries else None
+                    if res and res.get("url"):
+                        return res, ""
+                    return None, " ".join(cap_logger.errors).lower()
+                except Exception as ex:
+                    return None, (str(ex) + " " + " ".join(cap_logger.errors)).lower()
+
+            default_strategy = {
+                "format": "bestaudio[acodec=opus]/bestaudio/best",
+                "noplaylist": True,
+                "skip_download": True,
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": 6,
+                "source_address": "0.0.0.0",
+                "extractor_args": self._build_youtube_extractor_args(),
+            }
+            if self.yt_proxy:
+                default_strategy["proxy"] = self.yt_proxy
+            android_strategy = {
+                "format": "bestaudio/best",
+                "noplaylist": True,
+                "skip_download": True,
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": 5,
+                "source_address": "0.0.0.0",
+                "extractor_args": self._build_youtube_extractor_args({
+                    "player_client": ["android"],
+                    "player_skip": ["webpage", "configs", "js"],
+                }),
+            }
+            if self.yt_proxy:
+                android_strategy["proxy"] = self.yt_proxy
+            cookie_strategy = None
+            if self.cookie_path and now >= getattr(self, "_cookie_rate_limited_until", 0.0):
+                cookie_strategy = {
                     "format": "bestaudio[acodec=opus]/bestaudio/best",
                     "noplaylist": True,
                     "skip_download": True,
                     "quiet": True,
                     "no_warnings": True,
-                    "logger": YtdlSilentLogger(),
                     "socket_timeout": 6,
                     "source_address": "0.0.0.0",
+                    "cookiefile": self.cookie_path,
                     "extractor_args": self._build_youtube_extractor_args(),
                 }
-                android_strategy = {
-                    "format": "bestaudio/best",
-                    "noplaylist": True,
-                    "skip_download": True,
-                    "quiet": True,
-                    "no_warnings": True,
-                    "logger": YtdlSilentLogger(),
-                    "socket_timeout": 5,
-                    "source_address": "0.0.0.0",
-                    "extractor_args": self._build_youtube_extractor_args({
-                        "player_client": ["android"],
-                        "player_skip": ["webpage", "configs", "js"],
-                    }),
-                }
-                cookie_strategy = None
-                if self.cookie_path and now >= getattr(self, "_cookie_rate_limited_until", 0.0):
-                    cookie_strategy = {
-                        "format": "bestaudio[acodec=opus]/bestaudio/best",
-                        "noplaylist": True,
-                        "skip_download": True,
-                        "quiet": True,
-                        "no_warnings": True,
-                        "logger": YtdlSilentLogger(),
-                        "socket_timeout": 6,
-                        "source_address": "0.0.0.0",
-                        "cookiefile": self.cookie_path,
-                        "extractor_args": self._build_youtube_extractor_args(),
-                    }
+                if self.yt_proxy:
+                    cookie_strategy["proxy"] = self.yt_proxy
 
-                if prefer_alt_client:
-                    strategies = [s for s in (android_strategy, cookie_strategy, default_strategy) if s is not None]
-                else:
-                    strategies = [s for s in (default_strategy, android_strategy, cookie_strategy) if s is not None]
+            if prefer_alt_client:
+                strategies = [s for s in (android_strategy, cookie_strategy, default_strategy) if s is not None]
+            elif cookie_strategy is not None and now < getattr(self, "_prefer_cookie_direct_until", 0.0):
+                strategies = [cookie_strategy, default_strategy, android_strategy]
+            else:
+                strategies = [s for s in (default_strategy, android_strategy, cookie_strategy) if s is not None]
 
-                for opts in strategies:
-                    try:
-                        with yt_dlp.YoutubeDL(opts) as ydl:
-                            info = ydl.extract_info(clean_target, download=False)
-                        if info and "entries" in info and info["entries"]:
-                            entries = [e for e in info["entries"] if e]
-                            info = entries[0] if entries else None
-                        if info and info.get("url"):
-                            return info
-                    except Exception:
-                        continue
-                return None
+            info = None
+            saw_bot_on_cookieless = False
+            deadline = time.monotonic() + 20.0
+            for strat in strategies:
+                rem = deadline - time.monotonic()
+                if rem <= 1.0:
+                    break
+                try:
+                    async with self._extract_semaphore:
+                        cand, err_msg = await asyncio.wait_for(
+                            loop.run_in_executor(self.executor, lambda s=strat: _extract_strategy(s)),
+                            timeout=rem,
+                        )
+                except asyncio.TimeoutError:
+                    break
+                if err_msg and any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"]):
+                    if strat.get("cookiefile"):
+                        self._cookie_rate_limited_until = time.time() + 1800
+                        self._prefer_cookie_direct_until = 0.0
+                        self._emit_bot_alert("YouTube bot/rate-limit triggered with cookies during direct stream lookup; check cookies.txt.")
+                    else:
+                        saw_bot_on_cookieless = True
+                if cand is not None:
+                    if strat.get("cookiefile") and saw_bot_on_cookieless:
+                        self._prefer_cookie_direct_until = time.time() + 1800
+                    info = cand
+                    break
 
-            async with self._extract_semaphore:
-                info = await asyncio.wait_for(
-                    loop.run_in_executor(self.executor, _extract_direct),
-                    timeout=20.0,
-                )
+            if info is None and saw_bot_on_cookieless:
+                self._emit_bot_alert("YouTube bot/rate-limit triggered during direct stream lookup; check cookies.txt or YT_PROXY.")
 
             if not info or not info.get("url"):
                 if not fut.done():
@@ -2613,7 +2786,15 @@ class UniversalResolver:
 
             loop = asyncio.get_running_loop()
             is_bili = _url_host_matches(clean_target, ("bilibili.com", "b23.tv"))
+            search_q = self.clean_for_search(clean_target) or clean_target
+            search_target = f"ytsearch5:{search_q}"
+            is_http_target = clean_target.startswith(("http://", "https://"))
+            extract_input = clean_target if is_http_target else search_target
+            use_yt_proxy = bool(self.yt_proxy and (not is_http_target or self._is_youtube_target(clean_target)))
+
             opts = dict(self.ydl_opts_stream)
+            if not use_yt_proxy:
+                opts.pop("proxy", None)
             if is_bili:
                 opts["http_headers"] = {
                     **self.headers,
@@ -2621,81 +2802,89 @@ class UniversalResolver:
                     "Origin": "https://www.bilibili.com"
                 }
 
-            search_q = self.clean_for_search(clean_target) or clean_target
-            search_target = f"ytsearch5:{search_q}"
+            def _extract_stream_with_opts(ydl_opts, t_in):
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    return ydl.extract_info(t_in, download=False)
 
-            def _extract():
+            def _extract_stream_initial():
                 if is_bili:
                     try:
-                        with yt_dlp.YoutubeDL(opts) as ydl:
-                            if clean_target.startswith("http"):
-                                return ydl.extract_info(clean_target, download=False)
-                            return ydl.extract_info(search_target, download=False)
+                        return _extract_stream_with_opts(opts, extract_input), ""
                     except Exception:
-                        return None
-
+                        return None, ""
+                if self.yt_proxy and not use_yt_proxy:
+                    non_yt_opts = copy.deepcopy(opts)
+                    cap_logger = _YtdlCaptureLogger()
+                    non_yt_opts["logger"] = cap_logger
+                    try:
+                        res_info = _extract_stream_with_opts(non_yt_opts, extract_input)
+                        if res_info is None and cap_logger.errors:
+                            raise yt_dlp.utils.DownloadError(" | ".join(cap_logger.errors))
+                        return res_info, ""
+                    except Exception as ex:
+                        return None, (str(ex) + " " + " ".join(cap_logger.errors)).lower()
                 ydl_inst = self._acquire_ydl_stream()
                 cap_logger = _YtdlCaptureLogger()
                 old_logger = ydl_inst.params.get("logger")
                 ydl_inst.params["logger"] = cap_logger
                 try:
-                    if clean_target.startswith("http"):
-                        res_info = ydl_inst.extract_info(clean_target, download=False)
-                    else:
-                        res_info = ydl_inst.extract_info(search_target, download=False)
+                    res_info = ydl_inst.extract_info(extract_input, download=False)
                     if res_info is None and cap_logger.errors:
                         raise yt_dlp.utils.DownloadError(" | ".join(cap_logger.errors))
-                    return res_info
+                    return res_info, ""
                 except Exception as ex:
-                    err_msg = (str(ex) + " " + " ".join(cap_logger.errors)).lower()
-                    if any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"]):
-                        self._cookie_rate_limited_until = time.time() + 1800
-                        self._emit_bot_alert("YouTube bot/rate-limit triggered. Falling back to cookieless stream extraction; check cookies.txt.")
-
-                    try:
-                        retry_opts = copy.deepcopy(self.ydl_opts_stream)
-                        retry_opts.pop("cookiefile", None)
-                        retry_opts["source_address"] = "0.0.0.0"
-                        retry_opts["format"] = "best/ba/b"
-                        retry_opts["extractor_args"] = self._build_youtube_extractor_args({
-                            "player_client": ["android", "ios", "mweb", "web"]
-                        })
-                        with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
-                            if clean_target.startswith("http"):
-                                return ydl_retry.extract_info(clean_target, download=False)
-                            return ydl_retry.extract_info(search_target, download=False)
-                    except Exception:
-                        pass
-
-                    if "confirm your age" in err_msg or "sign in" in err_msg or "format is not available" in err_msg or "requested format" in err_msg:
-                        try:
-                            retry_opts = copy.deepcopy(opts)
-                            retry_opts.pop("cookiefile", None)
-                            retry_opts["source_address"] = "0.0.0.0"
-                            retry_opts["format"] = "best/ba/b"
-                            retry_opts["extractor_args"] = self._build_youtube_extractor_args({
-                                "player_client": ["tv_embedded", "tv", "android"]
-                            })
-                            with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
-                                if clean_target.startswith("http"):
-                                    return ydl_retry.extract_info(clean_target, download=False)
-                                return ydl_retry.extract_info(search_target, download=False)
-                        except Exception:
-                            return None
-                    return None
+                    return None, (str(ex) + " " + " ".join(cap_logger.errors)).lower()
                 finally:
                     ydl_inst.params["logger"] = old_logger
                     self._release_ydl_stream(ydl_inst)
 
             info = None
-            async with self._extract_semaphore:
-                try:
-                    info = await asyncio.wait_for(
-                        loop.run_in_executor(self.executor, _extract),
-                        timeout=25.0,
-                    )
-                except Exception:
-                    info = None
+            stream_deadline = time.monotonic() + 25.0
+
+            async def _run_stream_step(fn):
+                rem = stream_deadline - time.monotonic()
+                if rem <= 1.0:
+                    return None
+                async with self._extract_semaphore:
+                    return await asyncio.wait_for(loop.run_in_executor(self.executor, fn), timeout=rem)
+
+            try:
+                had_cookie = bool(self.cookie_path and time.time() >= self._cookie_rate_limited_until)
+                info, err_msg = await _run_stream_step(_extract_stream_initial)
+                if info is None and not is_bili:
+                    if had_cookie and any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"]):
+                        self._cookie_rate_limited_until = time.time() + 1800
+                        self._emit_bot_alert("YouTube bot/rate-limit triggered. Falling back to cookieless stream extraction; check cookies.txt.")
+                    if had_cookie:
+                        retry_opts = copy.deepcopy(self.ydl_opts_stream)
+                        retry_opts.pop("cookiefile", None)
+                        if not use_yt_proxy:
+                            retry_opts.pop("proxy", None)
+                        retry_opts["source_address"] = "0.0.0.0"
+                        retry_opts["format"] = "bestaudio/ba/best[height<=720]/best/b"
+                        retry_opts["extractor_args"] = self._build_youtube_extractor_args({
+                            "player_client": ["android", "ios", "mweb", "web"]
+                        })
+                        try:
+                            info = await _run_stream_step(lambda: _extract_stream_with_opts(retry_opts, extract_input))
+                        except Exception:
+                            info = None
+                    if info is None and ("confirm your age" in err_msg or "sign in" in err_msg or "format is not available" in err_msg or "requested format" in err_msg):
+                        tv_opts = copy.deepcopy(opts)
+                        tv_opts.pop("cookiefile", None)
+                        if not use_yt_proxy:
+                            tv_opts.pop("proxy", None)
+                        tv_opts["source_address"] = "0.0.0.0"
+                        tv_opts["format"] = "bestaudio/ba/best[height<=720]/best/b"
+                        tv_opts["extractor_args"] = self._build_youtube_extractor_args({
+                            "player_client": ["tv_embedded", "tv", "android"]
+                        })
+                        try:
+                            info = await _run_stream_step(lambda: _extract_stream_with_opts(tv_opts, extract_input))
+                        except Exception:
+                            info = None
+            except Exception:
+                info = None
 
             if not info:
                 if not fut.done():
@@ -2703,7 +2892,7 @@ class UniversalResolver:
                 return None
             if "entries" in info and info["entries"]:
                 valid_entries = [e for e in info["entries"] if e]
-                if len(valid_entries) > 1 and not clean_target.startswith("http"):
+                if len(valid_entries) > 1 and not is_http_target:
                     ranked = sorted(
                         valid_entries,
                         key=lambda x: self._score_music_candidate(
@@ -2796,16 +2985,16 @@ class UniversalResolver:
                 try:
                     retry_opts = dict(self.ydl_opts_stream)
                     retry_opts.pop("cookiefile", None)
-                    retry_opts["format"] = "best/ba/b"
+                    if not use_yt_proxy:
+                        retry_opts.pop("proxy", None)
+                    retry_opts["format"] = "bestaudio/ba/best[height<=720]/best/b"
                     retry_opts["socket_timeout"] = 5
                     retry_opts["extractor_args"] = self._build_youtube_extractor_args({
                         "player_client": ["android"]
                     })
                     def _extract_retry():
                         with yt_dlp.YoutubeDL(retry_opts) as ydl_retry:
-                            if clean_target.startswith("http"):
-                                return ydl_retry.extract_info(clean_target, download=False)
-                            return ydl_retry.extract_info(search_target, download=False)
+                            return ydl_retry.extract_info(extract_input, download=False)
                     async with self._extract_semaphore:
                         retry_info = await asyncio.wait_for(
                             loop.run_in_executor(self.executor, _extract_retry),
@@ -2840,7 +3029,15 @@ class UniversalResolver:
                 video_id = None
 
             start_offset = 0.0
-            if video_id and not is_bili and re.match(r"^[0-9A-Za-z_-]{11}$", video_id):
+            stream_ext = str(info.get("extractor_key") or info.get("extractor") or "").lower()
+            stream_web = str(info.get("webpage_url") or clean_target or "")
+            is_yt_stream = (
+                (not is_bili)
+                and bool(video_id)
+                and bool(re.match(r"^[0-9A-Za-z_-]{11}$", video_id))
+                and (stream_ext.startswith("youtube") or _url_host_matches(stream_web, ("youtube.com", "youtu.be")))
+            )
+            if is_yt_stream:
                 start_offset = await self._fetch_sponsorblock_offset(video_id)
                 if start_offset <= 0.0 and info.get("chapters"):
                     chaps = info.get("chapters", [])
@@ -2873,7 +3070,14 @@ class UniversalResolver:
                     sanitized_hdrs[str(hk)] = hv
 
             if "googlevideo.com" in stream_url or "youtube.com" in stream_url:
-                before_opts = reconnect_flags
+                if (
+                    use_yt_proxy
+                    and self.yt_proxy.lower().startswith(("http://", "https://"))
+                    and not any(c in self.yt_proxy for c in ('"', "'", "\r", "\n"))
+                ):
+                    before_opts = f'-http_proxy "{self.yt_proxy}" -protocol_whitelist http,https,httpproxy,tcp,tls,crypto {reconnect_flags}'
+                else:
+                    before_opts = reconnect_flags
             else:
                 hdr_opt = _format_ffmpeg_headers_opt(sanitized_hdrs)
                 before_opts = f"{hdr_opt} {reconnect_flags}".strip()
@@ -2962,8 +3166,8 @@ class UniversalResolver:
             "試聽", "片段", "卡拉ok", "karaoke"
         ]
 
-        q_lower = title.lower()
-        q_words = [w for w in re.split(r'[\s\-_|/]+', q_lower) if len(w) > 0]
+        q_norm = self._normalize_cjk(title)
+        q_words = [w for w in re.split(r'[\s\-_|/]+', q_norm) if len(w) > 0]
 
         try:
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
@@ -2980,12 +3184,13 @@ class UniversalResolver:
                         bvid = bv_m.group(1)
                         clean_t = re.sub(r'<[^>]+>', '', t_m.group(1)).strip()
                         t_lower = clean_t.lower()
+                        t_norm = self._normalize_cjk(clean_t)
 
-                        if any(bad in t_lower and bad not in q_lower for bad in blacklist):
+                        if any(self._normalize_cjk(bad) in t_norm and self._normalize_cjk(bad) not in q_norm for bad in blacklist):
                             continue
 
                         if q_words:
-                            matched = sum(1 for w in q_words if w in t_lower)
+                            matched = sum(1 for w in q_words if w in t_norm)
                             if matched < min(len(q_words), 2):
                                 continue
 
@@ -3025,6 +3230,7 @@ class UniversalResolver:
     async def _search_soundcloud_stream(self, title: str) -> Optional[Dict[str, Any]]:
         loop = asyncio.get_running_loop()
         opts = dict(self.ydl_opts_stream)
+        opts.pop("proxy", None)
         def _extract():
             with yt_dlp.YoutubeDL(opts) as ydl:
                 return ydl.extract_info(f"scsearch1:{title}", download=False)
@@ -3078,8 +3284,8 @@ class UniversalResolver:
         query = clean_title or target_title
 
         original_vid = None
-        if "youtube.com" in title_or_url or "youtu.be" in title_or_url:
-            v_m = re.search(r"(?:v=|youtu\.be/)([0-9A-Za-z_-]{11})", title_or_url)
+        if _url_host_matches(title_or_url, ("youtube.com", "youtu.be")):
+            v_m = _YT_VIDEO_ID_RE.search(title_or_url)
             if v_m:
                 original_vid = v_m.group(1)
 
@@ -3559,6 +3765,8 @@ class UniversalResolver:
     async def preload_track_audio(self, stream_url: str, http_headers: Dict[str, Any], track_id: str) -> Optional[str]:
         if not stream_url or not track_id or ".m3u8" in stream_url.lower():
             return None
+        if self.yt_proxy and _url_host_matches(stream_url, ("googlevideo.com", "youtube.com", "youtu.be")):
+            return None
         if not await self._is_safe_public_url(stream_url):
             return None
         safe_id = re.sub(r"[^0-9A-Za-z_-]", "_", str(track_id))[:80]
@@ -3571,7 +3779,7 @@ class UniversalResolver:
             return None
 
         target_path = os.path.join(cache_dir, f"{safe_id}.audio")
-        part_path = os.path.join(cache_dir, f"{safe_id}.part")
+        part_path = os.path.join(cache_dir, f"{safe_id}.{os.getpid()}.{secrets.token_hex(4)}.part")
         if os.path.exists(target_path) and os.path.getsize(target_path) > 10240:
             return target_path
 
@@ -3595,7 +3803,29 @@ class UniversalResolver:
                 req_headers = dict(http_headers or {})
                 if "User-Agent" not in req_headers:
                     req_headers["User-Agent"] = self.headers["User-Agent"]
-                async with session.get(stream_url, headers=req_headers, timeout=aiohttp.ClientTimeout(total=45, connect=5, sock_read=15)) as resp:
+                curr_url = stream_url
+                resp = None
+                for _ in range(5):
+                    if not curr_url.startswith(("http://", "https://")) or not await self._is_safe_public_url(curr_url):
+                        return None
+                    resp = await session.get(
+                        curr_url,
+                        headers=req_headers,
+                        allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(total=45, connect=5, sock_read=15),
+                    )
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("Location", "")
+                        await resp.release()
+                        resp = None
+                        if not loc:
+                            return None
+                        curr_url = urllib.parse.urljoin(curr_url, loc)
+                        continue
+                    break
+                if resp is None:
+                    return None
+                async with resp:
                     if resp.status not in (200, 206):
                         return None
                     ctype = (resp.headers.get("Content-Type") or "").lower()

@@ -25,12 +25,22 @@ class PlayStatsManager:
             os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         if self._initialized:
             return
-        conn.execute("PRAGMA journal_mode=WAL;")
+        for attempt in range(2):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                break
+            except sqlite3.OperationalError:
+                if attempt == 0:
+                    time.sleep(0.1)
+                else:
+                    raise
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute(
             """

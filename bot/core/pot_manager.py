@@ -32,10 +32,18 @@ class PotTokenManager:
         self._last_pushed_at: float = 0.0
         self._next_refresh_at: float = 0.0
         self._warned_unreachable: bool = False
+        self._pushed_node_uris: set[str] = set()
         self._refresh_config()
 
     def _refresh_config(self) -> None:
-        self.enabled = os.getenv("POT_ENABLED", "true").strip().lower() in ("true", "1", "yes")
+        self.yt_dlp_enabled = os.getenv("POT_ENABLED", "true").strip().lower() in ("true", "1", "yes")
+        raw_push = os.getenv("POT_LAVALINK_PUSH_ENABLED", "").strip().lower()
+        if raw_push:
+            self.enabled = self.yt_dlp_enabled and (raw_push in ("true", "1", "yes"))
+        else:
+            inst_id = os.getenv("BOT_INSTANCE_ID", "main").strip().lower()
+            is_main = inst_id in ("", "main", "default", "primary")
+            self.enabled = self.yt_dlp_enabled and is_main
         url = os.getenv("POT_PROVIDER_URL", "http://127.0.0.1:4416").strip().rstrip("/")
         if not url:
             url = "http://127.0.0.1:4416"
@@ -170,36 +178,64 @@ class PotTokenManager:
             "expiresAt": self._parse_expires_at(data.get("expiresAt")),
         }
 
+    def invalidate_node(self, uri: Optional[str] = None) -> None:
+        if uri is None:
+            self._pushed_node_uris.clear()
+        else:
+            norm = str(uri).strip().rstrip("/")
+            if norm:
+                self._pushed_node_uris.discard(norm)
+
     async def _push_to_lavalink(
         self,
         session: aiohttp.ClientSession,
         po_token: str,
         visitor_data: str,
     ) -> bool:
-        node_uri = getattr(self.wavelink_manager, "node_uri", None)
-        node_password = getattr(self.wavelink_manager, "node_password", "")
-        if not node_uri:
+        targets = []
+        if hasattr(self.wavelink_manager, "get_connected_nodes"):
+            for n in self.wavelink_manager.get_connected_nodes():
+                uri = str(getattr(n, "uri", "") or "").strip().rstrip("/")
+                pw = str(getattr(n, "password", "") or "")
+                if uri:
+                    targets.append((uri, pw))
+        if not targets:
+            node_uri = getattr(self.wavelink_manager, "node_uri", None)
+            node_password = getattr(self.wavelink_manager, "node_password", "")
+            if node_uri:
+                targets.append((str(node_uri).strip().rstrip("/"), str(node_password)))
+        if not targets:
             return False
 
-        target_url = f"{str(node_uri).rstrip('/')}/youtube"
-        headers = {
-            "Authorization": str(node_password),
-            "Content-Type": "application/json",
-        }
         payload = {
             "poToken": po_token,
             "visitorData": visitor_data,
         }
-        async with session.post(
-            target_url,
-            json=payload,
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=8.0),
-        ) as resp:
-            if resp.status in (200, 204):
-                return True
-            logger.warning("[PoToken] Lavalink POST /youtube returned HTTP %s", resp.status)
-            return False
+        all_ok = len(targets) > 0
+        for uri, pw in targets:
+            target_url = f"{uri}/youtube"
+            headers = {
+                "Authorization": pw,
+                "Content-Type": "application/json",
+            }
+            try:
+                async with session.post(
+                    target_url,
+                    json=payload,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=8.0),
+                ) as resp:
+                    if resp.status in (200, 204):
+                        self._pushed_node_uris.add(uri)
+                    else:
+                        all_ok = False
+                        self._pushed_node_uris.discard(uri)
+                        logger.warning("[PoToken] Lavalink POST /youtube (%s) returned HTTP %s", uri, resp.status)
+            except Exception as exc:
+                all_ok = False
+                self._pushed_node_uris.discard(uri)
+                logger.warning("[PoToken] Failed pushing to Lavalink (%s): %s", uri, type(exc).__name__)
+        return all_ok
 
     async def refresh_now(self, force: bool = False) -> bool:
         async with self._refresh_lock:
@@ -210,7 +246,17 @@ class PotTokenManager:
                 return False
 
             now = time.time()
-            if not force and (now - self._last_pushed_at) < 30.0:
+            connected_uris = set()
+            if hasattr(self.wavelink_manager, "get_connected_nodes"):
+                connected_uris = {
+                    str(getattr(n, "uri", "")).strip().rstrip("/")
+                    for n in self.wavelink_manager.get_connected_nodes()
+                    if getattr(n, "uri", None)
+                }
+            elif getattr(self.wavelink_manager, "node_uri", None):
+                connected_uris = {str(self.wavelink_manager.node_uri).strip().rstrip("/")}
+            has_unpushed_node = bool(connected_uris - getattr(self, "_pushed_node_uris", set()))
+            if not force and not has_unpushed_node and (now - self._last_pushed_at) < 30.0:
                 return True
 
             try:
