@@ -94,7 +94,7 @@ if %errorlevel% neq 0 (
     pause
     exit /b 1
 )
-for /f %%V in ('powershell -NoProfile -Command "$v=(& node -v 2>$null); if ($v -match '^v?(\d+)') { [int]$Matches[1] } else { 0 }"') do set "NODE_MAJOR=%%V"
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$v=(& node -v 2>$null); if ($v -match '^v?(\d+)') { [int]$Matches[1] } else { 0 }"`) do set "NODE_MAJOR=%%V"
 if !NODE_MAJOR! lss 22 (
     echo [WARNING] Node.js v22+ is recommended for bgutil PoToken provider ^(detected major: !NODE_MAJOR!^).
 )
@@ -165,14 +165,13 @@ for /d %%D in ("C:\Program Files\Eclipse Adoptium\jre-21*" "C:\Program Files\Ecl
 if "!JAVA_BIN!"=="" if exist "%ROOT_DIR%\lavalink\jre\bin\java.exe" (
     set "JAVA_BIN=%ROOT_DIR%\lavalink\jre\bin\java.exe"
 )
-if "!JAVA_BIN!"=="" (
-    where java >nul 2>&1
-    if !errorlevel! equ 0 (
-        for /f %%V in ('powershell -NoProfile -Command "$v=(& java -version 2>&1 | Out-String); if ($v -match '\"(\d+)[\._]') { [int]$Matches[1] } else { 0 }"') do (
-            if %%V geq 21 set "JAVA_BIN=java"
-        )
-    )
+if not "!JAVA_BIN!"=="" goto :JAVA_FOUND
+where java >nul 2>&1
+if !errorlevel! neq 0 goto :JAVA_FOUND
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$v=(& java -version 2>&1 | Out-String); if ($v -match '(?:version|openjdk)\s+\D*(\d+)') { [int]$Matches[1] } else { 0 }"`) do (
+    if %%V geq 21 set "JAVA_BIN=java"
 )
+:JAVA_FOUND
 if "!JAVA_BIN!"=="" (
     echo [ERROR] Java 21+ not found. Please install Eclipse Temurin JRE 21.
     pause
