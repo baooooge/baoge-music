@@ -2209,6 +2209,8 @@ class GuildPlayer:
             if stream_meta and stream_meta.get("stream_url"):
                 raw_stream_url = stream_meta["stream_url"]
                 hdrs = stream_meta.get("http_headers") or {}
+                yt_proxy = getattr(self.resolver, "yt_proxy", "") or ""
+                is_yt_raw = any(h in raw_stream_url.lower() for h in ("googlevideo.com", "youtube.com", "youtu.be"))
                 needs_bridge = (
                     "streetvoice.com" in sq
                     or "streetvoice.com" in str(next_item.get("webpage_url", ""))
@@ -2217,6 +2219,7 @@ class GuildPlayer:
                     or "bilibili.com" in str(next_item.get("webpage_url", ""))
                     or ".m3u8" in raw_stream_url.lower()
                     or any(k.lower() in ("referer", "origin") for k in hdrs)
+                    or (bool(yt_proxy) and is_yt_raw)
                 )
                 if not needs_bridge:
                     try:
@@ -2230,13 +2233,14 @@ class GuildPlayer:
                     bridge = getattr(self.bot, "audio_bridge", None)
                     if bridge and bridge.is_running:
                         try:
-                            src_prefix = "sv" if "streetvoice.com" in (sq + str(next_item.get("webpage_url", ""))) else ("bili" if ("bilibili.com" in sq or "b23.tv" in sq or "bilibili.com" in str(next_item.get("webpage_url", ""))) else "stream")
+                            src_prefix = "sv" if "streetvoice.com" in (sq + str(next_item.get("webpage_url", ""))) else ("bili" if ("bilibili.com" in sq or "b23.tv" in sq or "bilibili.com" in str(next_item.get("webpage_url", ""))) else ("yt" if is_yt_raw else "stream"))
                             bridge_url = bridge.register_stream(
                                 raw_stream_url,
                                 http_headers=hdrs,
                                 track_id=stream_meta.get("id") or next_item.get("id"),
                                 is_live=bool(stream_meta.get("is_live", False)),
                                 source_prefix=src_prefix,
+                                proxy_url=(yt_proxy if (yt_proxy and is_yt_raw) else None),
                             )
                             found = await wavelink.Playable.search(bridge_url, node=target_node)
                             cands = self._extract_lavalink_candidates(found)

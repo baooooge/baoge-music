@@ -1,4 +1,5 @@
 import os
+import io
 import asyncio
 import copy
 import json
@@ -132,22 +133,65 @@ class _YtdlCaptureLogger:
         if msg:
             self.errors.append(str(msg))
 
+_COOKIE_AUTH_NAMES = {
+    "SAPISID", "__Secure-1PSID", "__Secure-3PSID",
+    "LOGIN_INFO", "SID", "HSID", "SSID", "APISID",
+}
+_COOKIE_COMPAT_CLIENTS = ["mweb", "web", "tv"]
+
+
 class UniversalResolver:
     @staticmethod
-    def _is_valid_cookie_file(path: Optional[str]) -> bool:
-        if not path or not os.path.isfile(path) or os.path.getsize(path) < 10:
-            return False
+    def _parse_cookie_file(path: Optional[str]) -> tuple[Optional[str], int, bool, str]:
+        if not path or not os.path.isfile(path):
+            return None, 0, False, "file does not exist"
         try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("#") or not line:
-                        continue
-                    if len(line.split("\t")) == 7:
-                        return True
-            return False
-        except Exception:
-            return False
+            if os.path.getsize(path) < 10:
+                return None, 0, False, "file is empty or too small (< 10 bytes)"
+            with open(path, "r", encoding="utf-8-sig", errors="ignore") as f:
+                content = f.read()
+        except PermissionError:
+            return None, 0, False, "permission denied (check file ownership/chmod)"
+        except OSError as e:
+            return None, 0, False, str(e)
+
+        valid_count = 0
+        has_yt_auth = False
+        non_comment_sample = ""
+        for raw_line in content.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            check_line = raw_line.rstrip("\r\n").lstrip()
+            is_http_only = check_line.startswith("#HttpOnly_")
+            if is_http_only:
+                check_line = check_line[len("#HttpOnly_"):]
+            elif check_line.startswith("#"):
+                continue
+
+            if not non_comment_sample:
+                non_comment_sample = check_line
+
+            cols = check_line.split("\t")
+            if len(cols) >= 7:
+                valid_count += 1
+                domain = cols[0].strip().lower()
+                cname = cols[5].strip()
+                if ("youtube.com" in domain or "google.com" in domain) and cname in _COOKIE_AUTH_NAMES:
+                    has_yt_auth = True
+
+        if valid_count > 0:
+            return content, valid_count, has_yt_auth, ""
+
+        if non_comment_sample.startswith(("[", "{")):
+            return None, 0, False, "looks like JSON format; export in Netscape cookies.txt format"
+        if non_comment_sample and " " in non_comment_sample and "\t" not in non_comment_sample:
+            return None, 0, False, "missing tab delimiters (looks space-separated instead of Netscape tab-separated)"
+        return None, 0, False, "no valid 7-column Netscape cookie entries found"
+
+    @staticmethod
+    def _is_valid_cookie_file(path: Optional[str]) -> bool:
+        return UniversalResolver._parse_cookie_file(path)[1] > 0
 
     @staticmethod
     def _normalize_yt_proxy(raw: str) -> str:
@@ -225,13 +269,21 @@ class UniversalResolver:
             "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7"
         }
         
-        possible_cookie_paths = [
+        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        self._cookie_candidate_paths = list(dict.fromkeys([
             "/app/data/cookies.txt",
-            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "cookies.txt"),
-            os.path.join(os.getcwd(), "data", "cookies.txt")
-        ]
-        cookie_path = next((p for p in possible_cookie_paths if self._is_valid_cookie_file(p)), None)
-        self.cookie_path = cookie_path
+            os.path.abspath(os.path.join(project_root, "data", "cookies.txt")),
+            os.path.abspath(os.path.join(os.getcwd(), "data", "cookies.txt")),
+        ]))
+        self.cookie_path: Optional[str] = None
+        self._cookie_text: Optional[str] = None
+        self._cookie_loaded_path: Optional[str] = None
+        self._cookie_mtime: float = 0.0
+        self._cookie_size: int = -1
+        self._cookie_gen: int = 0
+        self._cookie_last_check_ts: float = 0.0
+        self._cookie_last_fail_sig: Optional[tuple[str, float, int]] = None
+        self._cookie_lock = threading.Lock()
 
         self.pot_enabled = os.getenv("POT_ENABLED", "true").strip().lower() in ("true", "1", "yes")
         pot_url = os.getenv("POT_PROVIDER_URL", "http://127.0.0.1:4416").strip().rstrip("/") or "http://127.0.0.1:4416"
@@ -265,8 +317,6 @@ class UniversalResolver:
             "youtube_include_dash_manifest": False,
             "youtube_include_hls_manifest": False
         }
-        if cookie_path:
-            self.ydl_opts_meta["cookiefile"] = cookie_path
         if self.yt_proxy:
             self.ydl_opts_meta["proxy"] = self.yt_proxy
 
@@ -286,8 +336,6 @@ class UniversalResolver:
             "youtube_include_dash_manifest": False,
             "youtube_include_hls_manifest": False
         }
-        if cookie_path:
-            self.ydl_opts_stream["cookiefile"] = cookie_path
         if self.yt_proxy:
             self.ydl_opts_stream["proxy"] = self.yt_proxy
 
@@ -322,6 +370,7 @@ class UniversalResolver:
         self._last_bot_alert_time = 0.0
         self._bg_tasks: set = set()
         self._debug_logger = self._init_debug_logger()
+        self._refresh_cookie_file(force=True)
 
     def _init_debug_logger(self) -> Optional[logging.Logger]:
         logger = logging.getLogger("baoge.resolver")
@@ -413,19 +462,167 @@ class UniversalResolver:
     async def _parse_html(self, html: str) -> BeautifulSoup:
         return await asyncio.to_thread(BeautifulSoup, html, "html.parser")
 
+    def _clear_ydl_pools(self):
+        with self._pool_lock:
+            old_pooled = list(self._meta_pool) + list(self._stream_pool)
+            self._meta_pool.clear()
+            self._stream_pool.clear()
+        for ydl_inst in old_pooled:
+            try:
+                ydl_inst.close()
+            except Exception:
+                pass
+
+    def _refresh_cookie_file(self, force: bool = False) -> None:
+        now = time.monotonic()
+        pools_to_clear = False
+        log_msg: Optional[str] = None
+        warn_msg: Optional[str] = None
+
+        with self._cookie_lock:
+            manual_path = self.cookie_path
+            if manual_path and manual_path != self._cookie_loaded_path and manual_path not in self._cookie_candidate_paths:
+                text, count, has_auth, err_reason = self._parse_cookie_file(manual_path)
+                if text is not None and count > 0:
+                    self._cookie_text = text
+                    self._cookie_loaded_path = manual_path
+                    self._cookie_gen += 1
+                    self._cookie_last_fail_sig = None
+                    pools_to_clear = True
+                    log_msg = f"[Cookies] Loaded {count} cookies from {manual_path} (YouTube auth: {'YES' if has_auth else 'NO'})"
+                    if not has_auth:
+                        warn_msg = f"[WARNING] [Cookies] {manual_path} has no YouTube/Google login cookies (SAPISID/LOGIN_INFO/PSID)."
+                else:
+                    self.cookie_path = None
+                    self._cookie_text = None
+                    self._cookie_loaded_path = None
+                    warn_msg = f"[WARNING] [Cookies] Failed to load {manual_path}: {err_reason}"
+            else:
+                if not force and (now - self._cookie_last_check_ts) < 5.0:
+                    return
+                self._cookie_last_check_ts = now
+                cand = next((p for p in self._cookie_candidate_paths if os.path.isfile(p)), None)
+                if cand is not None:
+                    try:
+                        st = os.stat(cand)
+                        sig = (cand, st.st_mtime, st.st_size)
+                    except OSError as e:
+                        sig = (cand, 0.0, -1)
+                        if sig != self._cookie_last_fail_sig:
+                            self._cookie_last_fail_sig = sig
+                            warn_msg = f"[WARNING] [Cookies] Cannot stat {cand}: {e}"
+                        cand = None
+
+                    if cand is not None:
+                        if (
+                            not force
+                            and cand == self._cookie_loaded_path
+                            and (sig[1], sig[2]) == (self._cookie_mtime, self._cookie_size)
+                            and self._cookie_text is not None
+                        ):
+                            return
+                        if not force and sig == self._cookie_last_fail_sig and self._cookie_text is None:
+                            return
+
+                        text, count, has_auth, err_reason = self._parse_cookie_file(cand)
+                        if text is not None and count > 0:
+                            changed = (
+                                cand != self._cookie_loaded_path
+                                or (sig[1], sig[2]) != (self._cookie_mtime, self._cookie_size)
+                                or self._cookie_text is None
+                            )
+                            self.cookie_path = cand
+                            self._cookie_text = text
+                            self._cookie_loaded_path = cand
+                            self._cookie_mtime = sig[1]
+                            self._cookie_size = sig[2]
+                            self._cookie_last_fail_sig = None
+                            if changed:
+                                self._cookie_rate_limited_until = 0.0
+                                self._prefer_cookie_direct_until = 0.0
+                                self._cookie_gen += 1
+                                pools_to_clear = True
+                                log_msg = f"[Cookies] Loaded {count} cookies from {cand} (YouTube auth: {'YES' if has_auth else 'NO'})"
+                                if not has_auth:
+                                    warn_msg = (
+                                        f"[WARNING] [Cookies] {cand} has no YouTube/Google login cookies "
+                                        "(SAPISID/LOGIN_INFO/PSID). Re-export while logged into youtube.com."
+                                    )
+                        else:
+                            had_loaded = self._cookie_text is not None
+                            self.cookie_path = None
+                            self._cookie_text = None
+                            self._cookie_loaded_path = None
+                            self._cookie_mtime = 0.0
+                            self._cookie_size = -1
+                            if had_loaded:
+                                self._cookie_gen += 1
+                                pools_to_clear = True
+                            if sig != self._cookie_last_fail_sig or force:
+                                self._cookie_last_fail_sig = sig
+                                warn_msg = f"[WARNING] [Cookies] Found {cand} but failed to load: {err_reason}"
+                else:
+                    had_loaded = self._cookie_loaded_path is not None
+                    if force or had_loaded:
+                        self.cookie_path = None
+                        self._cookie_text = None
+                        self._cookie_loaded_path = None
+                        self._cookie_mtime = 0.0
+                        self._cookie_size = -1
+                        self._cookie_last_fail_sig = None
+                        if had_loaded:
+                            self._cookie_gen += 1
+                            pools_to_clear = True
+                        log_msg = "[Cookies] No data/cookies.txt found (running cookieless + PoToken)."
+
+        if pools_to_clear:
+            self._clear_ydl_pools()
+        if log_msg:
+            print(log_msg)
+        if warn_msg:
+            print(warn_msg)
+
+    def _has_active_cookies(self, now: Optional[float] = None) -> bool:
+        self._refresh_cookie_file()
+        cur = time.time() if now is None else now
+        return bool(self._cookie_text and cur >= getattr(self, "_cookie_rate_limited_until", 0.0))
+
+    def _attach_cookie_opts(self, opts: Dict[str, Any], allow_cookie: bool = True) -> bool:
+        self._refresh_cookie_file()
+        if allow_cookie and self._cookie_text and time.time() >= getattr(self, "_cookie_rate_limited_until", 0.0):
+            opts["cookiefile"] = io.StringIO(self._cookie_text)
+            ex_args = opts.get("extractor_args")
+            yt_args = dict((ex_args or {}).get("youtube") or {})
+            clients = yt_args.get("player_client") or []
+            if any(c in ("android", "ios") for c in clients):
+                yt_args["player_client"] = list(_COOKIE_COMPAT_CLIENTS)
+                opts["extractor_args"] = self._build_youtube_extractor_args(yt_args)
+            return True
+        opts.pop("cookiefile", None)
+        return False
+
     def _acquire_ydl_meta(self) -> yt_dlp.YoutubeDL:
+        self._refresh_cookie_file()
+        gen = self._cookie_gen
         is_cookie_blocked = time.time() < self._cookie_rate_limited_until
         if not is_cookie_blocked:
             with self._pool_lock:
-                if self._meta_pool:
-                    return self._meta_pool.pop()
+                while self._meta_pool:
+                    inst = self._meta_pool.pop()
+                    if getattr(inst, "_baoge_cookie_gen", -1) == gen:
+                        return inst
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
         opts = copy.deepcopy(self.ydl_opts_meta)
-        if is_cookie_blocked:
-            opts.pop("cookiefile", None)
-        return yt_dlp.YoutubeDL(opts)
+        self._attach_cookie_opts(opts, allow_cookie=not is_cookie_blocked)
+        inst = yt_dlp.YoutubeDL(opts)
+        inst._baoge_cookie_gen = -1 if is_cookie_blocked else gen
+        return inst
 
     def _release_ydl_meta(self, ydl_inst: yt_dlp.YoutubeDL):
-        if time.time() < self._cookie_rate_limited_until:
+        if time.time() < self._cookie_rate_limited_until or getattr(ydl_inst, "_baoge_cookie_gen", -1) != self._cookie_gen:
             try:
                 ydl_inst.close()
             except Exception:
@@ -444,18 +641,27 @@ class UniversalResolver:
                 pass
 
     def _acquire_ydl_stream(self) -> yt_dlp.YoutubeDL:
+        self._refresh_cookie_file()
+        gen = self._cookie_gen
         is_cookie_blocked = time.time() < self._cookie_rate_limited_until
         if not is_cookie_blocked:
             with self._pool_lock:
-                if self._stream_pool:
-                    return self._stream_pool.pop()
+                while self._stream_pool:
+                    inst = self._stream_pool.pop()
+                    if getattr(inst, "_baoge_cookie_gen", -1) == gen:
+                        return inst
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
         opts = copy.deepcopy(self.ydl_opts_stream)
-        if is_cookie_blocked:
-            opts.pop("cookiefile", None)
-        return yt_dlp.YoutubeDL(opts)
+        self._attach_cookie_opts(opts, allow_cookie=not is_cookie_blocked)
+        inst = yt_dlp.YoutubeDL(opts)
+        inst._baoge_cookie_gen = -1 if is_cookie_blocked else gen
+        return inst
 
     def _release_ydl_stream(self, ydl_inst: yt_dlp.YoutubeDL):
-        if time.time() < self._cookie_rate_limited_until:
+        if time.time() < self._cookie_rate_limited_until or getattr(ydl_inst, "_baoge_cookie_gen", -1) != self._cookie_gen:
             try:
                 ydl_inst.close()
             except Exception:
@@ -2252,7 +2458,7 @@ class UniversalResolver:
                     return await asyncio.wait_for(loop.run_in_executor(self.executor, fn), timeout=rem)
 
             try:
-                had_cookie = bool(self.cookie_path and time.time() >= self._cookie_rate_limited_until)
+                had_cookie = self._has_active_cookies()
                 res_info, err_msg = await _run_step(lambda: _extract_initial(target_query, custom_playlistend))
                 if res_info is not None:
                     return res_info
@@ -2572,7 +2778,10 @@ class UniversalResolver:
             def _extract_strategy(opts: Dict[str, Any]) -> tuple[Optional[Dict[str, Any]], str]:
                 cap_logger = _YtdlCaptureLogger()
                 run_opts = dict(opts)
+                use_cookie = bool(run_opts.pop("_use_cookie", False))
                 run_opts["logger"] = cap_logger
+                if use_cookie and self._cookie_text:
+                    run_opts["cookiefile"] = io.StringIO(self._cookie_text)
                 try:
                     with yt_dlp.YoutubeDL(run_opts) as ydl:
                         res = ydl.extract_info(clean_target, download=False)
@@ -2613,7 +2822,7 @@ class UniversalResolver:
             if self.yt_proxy:
                 android_strategy["proxy"] = self.yt_proxy
             cookie_strategy = None
-            if self.cookie_path and now >= getattr(self, "_cookie_rate_limited_until", 0.0):
+            if self._has_active_cookies(now):
                 cookie_strategy = {
                     "format": "bestaudio[acodec=opus]/bestaudio/best",
                     "noplaylist": True,
@@ -2622,18 +2831,20 @@ class UniversalResolver:
                     "no_warnings": True,
                     "socket_timeout": 6,
                     "source_address": "0.0.0.0",
-                    "cookiefile": self.cookie_path,
-                    "extractor_args": self._build_youtube_extractor_args(),
+                    "_use_cookie": True,
+                    "extractor_args": self._build_youtube_extractor_args({
+                        "player_client": list(_COOKIE_COMPAT_CLIENTS),
+                    }),
                 }
                 if self.yt_proxy:
                     cookie_strategy["proxy"] = self.yt_proxy
 
             if prefer_alt_client:
                 strategies = [s for s in (android_strategy, cookie_strategy, default_strategy) if s is not None]
-            elif cookie_strategy is not None and now < getattr(self, "_prefer_cookie_direct_until", 0.0):
+            elif cookie_strategy is not None:
                 strategies = [cookie_strategy, default_strategy, android_strategy]
             else:
-                strategies = [s for s in (default_strategy, android_strategy, cookie_strategy) if s is not None]
+                strategies = [default_strategy, android_strategy]
 
             info = None
             saw_bot_on_cookieless = False
@@ -2642,6 +2853,7 @@ class UniversalResolver:
                 rem = deadline - time.monotonic()
                 if rem <= 1.0:
                     break
+                used_cookie = bool(strat.get("_use_cookie"))
                 try:
                     async with self._extract_semaphore:
                         cand, err_msg = await asyncio.wait_for(
@@ -2651,14 +2863,14 @@ class UniversalResolver:
                 except asyncio.TimeoutError:
                     break
                 if err_msg and any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"]):
-                    if strat.get("cookiefile"):
+                    if used_cookie:
                         self._cookie_rate_limited_until = time.time() + 1800
                         self._prefer_cookie_direct_until = 0.0
                         self._emit_bot_alert("YouTube bot/rate-limit triggered with cookies during direct stream lookup; check cookies.txt.")
                     else:
                         saw_bot_on_cookieless = True
                 if cand is not None:
-                    if strat.get("cookiefile") and saw_bot_on_cookieless:
+                    if used_cookie and saw_bot_on_cookieless:
                         self._prefer_cookie_direct_until = time.time() + 1800
                     info = cand
                     break
@@ -2849,7 +3061,7 @@ class UniversalResolver:
                     return await asyncio.wait_for(loop.run_in_executor(self.executor, fn), timeout=rem)
 
             try:
-                had_cookie = bool(self.cookie_path and time.time() >= self._cookie_rate_limited_until)
+                had_cookie = self._has_active_cookies()
                 info, err_msg = await _run_stream_step(_extract_stream_initial)
                 if info is None and not is_bili:
                     if had_cookie and any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"]):
@@ -3323,8 +3535,9 @@ class UniversalResolver:
 
         if video_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(video_id)):
             mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
-            opts = dict(self.ydl_opts_meta)
+            opts = copy.deepcopy(self.ydl_opts_meta)
             opts["playlistend"] = 15
+            self._attach_cookie_opts(opts)
 
             def _extract_mix():
                 with yt_dlp.YoutubeDL(opts) as ydl:
@@ -3368,8 +3581,9 @@ class UniversalResolver:
 
         clean_seed = re.sub(r"[\(\[【《『].*?[\)\]】》』]", "", query_seed).strip()
         search_query = f"ytsearch5:{clean_seed} official audio"
-        opts = dict(self.ydl_opts_meta)
+        opts = copy.deepcopy(self.ydl_opts_meta)
         opts["playlistend"] = 5
+        self._attach_cookie_opts(opts)
 
         def _extract_search(q_target):
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -3681,7 +3895,8 @@ class UniversalResolver:
         return res["lyrics"] if res else None
 
     async def verify_cookies_task(self):
-        if not getattr(self, "cookie_path", None):
+        self._refresh_cookie_file(force=True)
+        if not self._cookie_text:
             if self.alert_callback:
                 try:
                     self.alert_callback("System Alert: cookies.txt was not detected. YouTube streams may face rate limits.")
@@ -3692,11 +3907,12 @@ class UniversalResolver:
         loop = asyncio.get_running_loop()
 
         def _check():
-            opts = dict(self.ydl_opts_meta)
+            opts = copy.deepcopy(self.ydl_opts_meta)
             opts["playlistend"] = 1
             opts["ignoreerrors"] = False
             cap_logger = _YtdlCaptureLogger()
             opts["logger"] = cap_logger
+            self._attach_cookie_opts(opts, allow_cookie=True)
             with yt_dlp.YoutubeDL(opts) as ydl:
                 res = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
                 if not res and cap_logger.errors:
