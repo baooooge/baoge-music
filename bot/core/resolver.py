@@ -291,6 +291,7 @@ class UniversalResolver:
             pot_url = pot_url.replace("://bgutil-provider:", "://127.0.0.1:", 1)
         self.pot_provider_url = pot_url
         self.yt_proxy = self._normalize_yt_proxy(os.getenv("YT_PROXY", ""))
+        self.yt_cookies_first = os.getenv("YT_COOKIES_FIRST", "0").strip().lower() in ("1", "true", "yes")
 
         youtube_meta_extractor_args = self._build_youtube_extractor_args({
             "player_client": ["android", "ios", "mweb", "web"]
@@ -313,6 +314,7 @@ class UniversalResolver:
             "socket_timeout": 5,
             "source_address": "0.0.0.0",
             "http_headers": self.headers,
+            "js_runtimes": {"deno": {}, "node": {}},
             "extractor_args": youtube_meta_extractor_args,
             "youtube_include_dash_manifest": False,
             "youtube_include_hls_manifest": False
@@ -332,6 +334,7 @@ class UniversalResolver:
             "socket_timeout": 5,
             "source_address": "0.0.0.0",
             "http_headers": self.headers,
+            "js_runtimes": {"deno": {}, "node": {}},
             "extractor_args": youtube_stream_extractor_args,
             "youtube_include_dash_manifest": False,
             "youtube_include_hls_manifest": False
@@ -2802,6 +2805,7 @@ class UniversalResolver:
                 "no_warnings": True,
                 "socket_timeout": 6,
                 "source_address": "0.0.0.0",
+                "js_runtimes": {"deno": {}, "node": {}},
                 "extractor_args": self._build_youtube_extractor_args(),
             }
             if self.yt_proxy:
@@ -2831,6 +2835,7 @@ class UniversalResolver:
                     "no_warnings": True,
                     "socket_timeout": 6,
                     "source_address": "0.0.0.0",
+                    "js_runtimes": {"deno": {}, "node": {}},
                     "_use_cookie": True,
                     "extractor_args": self._build_youtube_extractor_args({
                         "player_client": list(_COOKIE_COMPAT_CLIENTS),
@@ -2841,12 +2846,16 @@ class UniversalResolver:
 
             if prefer_alt_client:
                 strategies = [s for s in (android_strategy, cookie_strategy, default_strategy) if s is not None]
-            elif cookie_strategy is not None:
+            elif cookie_strategy is not None and (
+                getattr(self, "yt_cookies_first", False)
+                or now < getattr(self, "_prefer_cookie_direct_until", 0.0)
+            ):
                 strategies = [cookie_strategy, default_strategy, android_strategy]
             else:
-                strategies = [default_strategy, android_strategy]
+                strategies = [s for s in (default_strategy, cookie_strategy, android_strategy) if s is not None]
 
             info = None
+            cookieless_failed = False
             saw_bot_on_cookieless = False
             deadline = time.monotonic() + 20.0
             for strat in strategies:
@@ -2870,10 +2879,12 @@ class UniversalResolver:
                     else:
                         saw_bot_on_cookieless = True
                 if cand is not None:
-                    if used_cookie and saw_bot_on_cookieless:
+                    if used_cookie and (cookieless_failed or saw_bot_on_cookieless):
                         self._prefer_cookie_direct_until = time.time() + 1800
                     info = cand
                     break
+                elif not used_cookie:
+                    cookieless_failed = True
 
             if info is None and saw_bot_on_cookieless:
                 self._emit_bot_alert("YouTube bot/rate-limit triggered during direct stream lookup; check cookies.txt or YT_PROXY.")
