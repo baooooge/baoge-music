@@ -89,6 +89,7 @@ services:
     image: ghcr.io/lavalink-devs/lavalink:4.2
     container_name: baoge-lavalink
     restart: always
+    user: "0:0"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
