@@ -1957,10 +1957,15 @@ class GuildPlayer:
             stream_meta, effective_prefer_bridge
         )
         if playable is None:
+            if hasattr(self.resolver, "evict_direct_pools"):
+                self.resolver.evict_direct_pools()
+            tried_urls = {stream_url} if stream_url else set()
+
             alt_meta = await self.resolver.get_youtube_direct_stream(
                 yt_url, force_refresh=True, prefer_alt_client=not prefer_alt_client
             )
             if alt_meta and alt_meta.get("stream_url"):
+                tried_urls.add(alt_meta["stream_url"])
                 alt_playable, alt_bridge, alt_url, alt_applied = await _try_load_stream(
                     alt_meta, effective_prefer_bridge
                 )
@@ -1970,6 +1975,24 @@ class GuildPlayer:
                     used_bridge = alt_bridge
                     stream_url = alt_url
                     bridge_applied_offset = alt_applied
+
+            if playable is None:
+                try:
+                    pot_meta = await self.resolver.get_youtube_direct_stream(
+                        yt_url, force_refresh=True, prefer_alt_client=True, force_pot_client=True
+                    )
+                except TypeError:
+                    pot_meta = None
+                if pot_meta and pot_meta.get("stream_url") and pot_meta["stream_url"] not in tried_urls:
+                    pot_playable, pot_bridge, pot_url, pot_applied = await _try_load_stream(
+                        pot_meta, effective_prefer_bridge
+                    )
+                    if pot_playable is not None:
+                        stream_meta = pot_meta
+                        playable = pot_playable
+                        used_bridge = pot_bridge
+                        stream_url = pot_url
+                        bridge_applied_offset = pot_applied
 
         if playable is None:
             return None
@@ -2845,8 +2868,10 @@ class GuildPlayer:
                                 wall_elapsed = max(0.0, (self.pause_time if self.pause_time > 0.0 else time.time()) - self.track_start_time)
                                 elapsed = max(self.get_elapsed_seconds(), int(wall_elapsed))
                                 exc_msg = getattr(self, "_last_track_exception_msg", "")
-                                if "302" in exc_msg and elapsed < 5.0:
+                                if "302" in exc_msg:
                                     retry_item["_prefer_bridge"] = True
+                                    if elapsed >= 3.0:
+                                        retry_item["start_offset"] = max(0, int(elapsed))
                                 elif elapsed >= 3.0:
                                     retry_item["start_offset"] = max(0, int(elapsed))
                             self._consecutive_lavalink_failures = max(0, getattr(self, "_consecutive_lavalink_failures", 1) - 1)
