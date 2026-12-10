@@ -1354,9 +1354,15 @@ async def play_autocomplete(interaction: discord.Interaction, current: str) -> l
 async def play(interaction: discord.Interaction, search: str):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
 
-    search = bot.security_gateway.sanitize_and_truncate(search)
+    raw_search = search
+    search = bot.security_gateway.sanitize_and_truncate(raw_search)
     if not search:
         return await interaction.response.send_message(bot.i18n.get("NO_AUDIO_FOUND", loc), ephemeral=True)
+
+    if not bot.security_gateway.is_url(search):
+        extracted_url = bot.security_gateway.extract_embedded_url(raw_search)
+        if extracted_url:
+            search = extracted_url
 
     if bot.security_gateway.is_url(search):
         is_allowed, _ = bot.security_gateway.validate_url(search)
@@ -2950,6 +2956,8 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
                 p._autoplay_paused = False
             if not hasattr(p, "_track_stuck_pending_stop"):
                 p._track_stuck_pending_stop = False
+            if not hasattr(p, "_last_track_was_stuck"):
+                p._last_track_was_stuck = False
             if not hasattr(p, "_active_playable_id"):
                 p._active_playable_id = None
             if not hasattr(p, "_pending_seek_pos"):
@@ -2961,6 +2969,8 @@ async def perform_hot_reload(bot_instance: commands.Bot) -> tuple[bool, str]:
                 p._resumed_active_track = False
             if not hasattr(p, "_current_used_bridge"):
                 p._current_used_bridge = False
+            if not hasattr(p, "_bridge_time_offset"):
+                p._bridge_time_offset = 0.0
             if not hasattr(p, "current_filter"):
                 p.current_filter = "off"
             if not hasattr(p, "filter_enabled_by"):

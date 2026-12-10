@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import math
 import time
 import hmac
 import base64
@@ -348,6 +349,16 @@ class AudioBridge:
         if "." not in host or host.endswith((".local", ".internal", ".localhost")):
             raise ValueError(f"Forbidden non-public domain host: {host}")
 
+    @staticmethod
+    def _sanitize_start_seconds(start_seconds: Any) -> float:
+        try:
+            val = float(start_seconds or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(val) or val <= 0.0:
+            return 0.0
+        return val
+
     def register_stream(
         self,
         stream_url: str,
@@ -356,6 +367,7 @@ class AudioBridge:
         is_live: bool = False,
         source_prefix: str = "",
         proxy_url: Optional[str] = None,
+        start_seconds: float = 0.0,
     ) -> str:
         self._validate_stream_url(stream_url)
         self._prune_tokens()
@@ -367,6 +379,7 @@ class AudioBridge:
             "is_live": bool(is_live),
             "source_prefix": re.sub(r"[^0-9A-Za-z_-]", "", str(source_prefix or ""))[:16],
             "proxy_url": (proxy_url or "").strip(),
+            "start_seconds": 0.0 if bool(is_live) else self._sanitize_start_seconds(start_seconds),
             "created_at": time.monotonic(),
         }
         return f"{self.public_base_url}/stream/{token}.ogg"
@@ -449,6 +462,7 @@ class AudioBridge:
         stream_url: str,
         http_headers: Dict[str, str],
         http_proxy: Optional[str] = None,
+        start_seconds: float = 0.0,
     ) -> list[str]:
         self._validate_stream_url(stream_url)
         args = [self._find_ffmpeg(), "-loglevel", "fatal", "-nostats"]
@@ -484,8 +498,11 @@ class AudioBridge:
                 "-reconnect_delay_max", "2",
             ])
 
+        args.extend(["-protocol_whitelist", protocol_whitelist])
+        clean_start = self._sanitize_start_seconds(start_seconds)
+        if clean_start > 0.0:
+            args.extend(["-ss", f"{clean_start:.3f}"])
         args.extend([
-            "-protocol_whitelist", protocol_whitelist,
             "-i", stream_url,
             "-vn", "-sn", "-dn",
             "-c:a", "libopus",
@@ -511,7 +528,9 @@ class AudioBridge:
         entry["created_at"] = time.monotonic()
 
         stream_url = entry["stream_url"]
-        is_uncacheable = bool(entry.get("is_live"))
+        is_live = bool(entry.get("is_live"))
+        start_sec = 0.0 if is_live else self._sanitize_start_seconds(entry.get("start_seconds"))
+        is_uncacheable = is_live or start_sec > 0.0
         if is_uncacheable:
             cache_path, part_path = None, None
         else:
@@ -528,7 +547,12 @@ class AudioBridge:
 
         try:
             effective_proxy = await self._resolve_ffmpeg_http_proxy(entry.get("proxy_url"))
-            args = self._build_ffmpeg_args(stream_url, entry["http_headers"], http_proxy=effective_proxy)
+            args = self._build_ffmpeg_args(
+                stream_url,
+                entry["http_headers"],
+                http_proxy=effective_proxy,
+                start_seconds=start_sec,
+            )
         except ValueError as e:
             logger.warning("AudioBridge rejected stream URL/proxy: %s", e)
             return web.Response(status=403, text="Forbidden stream URL")

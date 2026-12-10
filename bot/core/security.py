@@ -83,6 +83,19 @@ class SecurityGateway:
     def is_url(self, query: str) -> bool:
         return bool(re.match(r"^https?://", query, re.IGNORECASE))
 
+    def extract_embedded_url(self, query: str) -> Optional[str]:
+        clean = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(query or "")).strip()
+        if not clean:
+            return None
+        for match in re.finditer(r"https?://[^\s<>\"'`\]\)】」》｝）]+", clean, re.IGNORECASE):
+            cand = match.group(0).rstrip(".,;:!?，。；：！？、\"'`)]}】」》｝）")
+            if not cand or len(cand) > MAX_URL_LENGTH:
+                continue
+            ok, _ = self.validate_url(cand)
+            if ok:
+                return cand
+        return None
+
     def validate_url(self, url: str) -> Tuple[bool, Optional[str]]:
         try:
             if not url or "\\" in url or any(c.isspace() for c in url):

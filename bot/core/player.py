@@ -1002,6 +1002,7 @@ class GuildPlayer:
         self._consecutive_lavalink_failures: int = 0
         self._autoplay_paused: bool = False
         self._track_stuck_pending_stop: bool = False
+        self._last_track_was_stuck: bool = False
         self._last_track_failed: bool = False
         self._track_ended_with_error: bool = False
         self._active_playable_id: Optional[str] = None
@@ -1010,6 +1011,7 @@ class GuildPlayer:
         self._disconnected_since: float = 0.0
         self._resumed_active_track: bool = False
         self._current_used_bridge: bool = False
+        self._bridge_time_offset: float = 0.0
         self._last_vc_status_key: Optional[tuple[int, str]] = None
         self._vc_status_forbidden_until: Dict[int, float] = {}
         try:
@@ -1076,6 +1078,8 @@ class GuildPlayer:
             "_http_retry_count",
             "_force_refresh_http",
             "_prefer_bridge",
+            "_prefer_alt_client",
+            "_skip_sponsorblock",
             "_resume_retries",
         ):
             cleaned.pop(tmp_k, None)
@@ -1153,7 +1157,13 @@ class GuildPlayer:
             if pending_pos is not None and (time.time() - pending_at) < 6.0:
                 extra = 0.0 if self.vc_is_paused() else max(0.0, time.time() - pending_at)
                 return max(0, int(pending_pos + extra))
-            return max(0, int(getattr(self.voice_client, "position", 0) // 1000))
+            base_pos = int(getattr(self.voice_client, "position", 0) // 1000)
+            bridge_off = float(getattr(self, "_bridge_time_offset", 0.0) or 0.0)
+            elapsed = max(0, int(base_pos + bridge_off))
+            dur = _sanitize_duration_sec((self.current or {}).get("duration"))
+            if dur > 0:
+                elapsed = min(elapsed, dur)
+            return elapsed
         if self.pause_time > 0.0:
             return max(0, int(self.pause_time - self.track_start_time))
         return max(0, int(time.time() - self.track_start_time))
@@ -1394,6 +1404,7 @@ class GuildPlayer:
         threshold = getattr(payload, "threshold", 0)
         logging.getLogger("discord.player").warning("Lavalink track stuck (%sms) in guild %s", threshold, self.guild_id)
         self._track_ended_with_error = True
+        self._last_track_was_stuck = True
         self._track_stuck_pending_stop = True
         self.stop_ticker()
         self.play_next_event.set()
@@ -1465,6 +1476,9 @@ class GuildPlayer:
                     self._pending_seek_at = time.time()
                     await self.voice_client.seek(seconds * 1000)
                     now_ts = time.time()
+                    self._bridge_time_offset = 0.0
+                    if self.current:
+                        self.current["start_offset"] = 0.0
                     self.track_start_time = now_ts - seconds
                     if self.pause_time > 0.0:
                         self.pause_time = now_ts
@@ -1592,7 +1606,16 @@ class GuildPlayer:
 
             if prev_item is not None:
                 prev_item = dict(prev_item)
-                for tmp_k in ("start_offset", "_is_resumed_segment", "_lavalink_http_fallback", "_http_retry_count", "_force_refresh_http", "_prefer_bridge"):
+                for tmp_k in (
+                    "start_offset",
+                    "_is_resumed_segment",
+                    "_lavalink_http_fallback",
+                    "_http_retry_count",
+                    "_force_refresh_http",
+                    "_prefer_bridge",
+                    "_prefer_alt_client",
+                    "_skip_sponsorblock",
+                ):
                     prev_item.pop(tmp_k, None)
                 prev_item["_from_previous"] = True
 
@@ -1862,22 +1885,39 @@ class GuildPlayer:
         fallback_item: Optional[Dict[str, Any]] = None,
         force_refresh: bool = False,
         prefer_bridge: bool = False,
+        prefer_alt_client: bool = False,
     ) -> Optional[tuple[Any, Dict[str, Any]]]:
         if wavelink is None or not yt_url or not hasattr(self.resolver, "get_youtube_direct_stream"):
             return None
-        stream_meta = await self.resolver.get_youtube_direct_stream(yt_url, force_refresh=force_refresh)
+        stream_meta = await self.resolver.get_youtube_direct_stream(
+            yt_url, force_refresh=force_refresh, prefer_alt_client=prefer_alt_client
+        )
+        if prefer_alt_client and (not stream_meta or not stream_meta.get("stream_url")):
+            stream_meta = await self.resolver.get_youtube_direct_stream(
+                yt_url, force_refresh=force_refresh, prefer_alt_client=False
+            )
         if not stream_meta or not stream_meta.get("stream_url"):
             return None
+
+        fb = fallback_item or {}
+        skip_sb = bool(fb.get("_skip_sponsorblock"))
+        vid_id_pre = stream_meta.get("id") or fb.get("id")
+        start_off = float(fb.get("start_offset") or 0.0)
+        if start_off <= 0.0 and not skip_sb and vid_id_pre and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id_pre)):
+            sb_off = self.resolver.get_cached_sponsorblock_offset(str(vid_id_pre))
+            if sb_off is not None:
+                start_off = sb_off
 
         yt_proxy = getattr(self.resolver, "yt_proxy", "") or ""
         effective_prefer_bridge = bool(prefer_bridge or yt_proxy)
 
         async def _try_load_stream(s_meta: Optional[Dict[str, Any]], use_bridge_only: bool):
             if not s_meta or not s_meta.get("stream_url"):
-                return None, False, ""
+                return None, False, "", False
             s_url = s_meta["stream_url"]
             loaded_playable = None
             loaded_bridge = False
+            bridge_applied = False
 
             if not use_bridge_only and ".m3u8" not in s_url.lower():
                 try:
@@ -1891,41 +1931,49 @@ class GuildPlayer:
                 bridge = getattr(self.bot, "audio_bridge", None)
                 if bridge and bridge.is_running:
                     try:
-                        fb_pre = fallback_item or {}
-                        bridge_url = bridge.register_stream(
-                            s_url,
-                            http_headers=s_meta.get("http_headers") or {},
-                            track_id=s_meta.get("id") or fb_pre.get("id"),
-                            is_live=bool(s_meta.get("is_live", False)),
-                            source_prefix="yt",
-                            proxy_url=yt_proxy or None,
-                        )
+                        is_live_stream = bool(s_meta.get("is_live", False))
+                        bridge_start = start_off if (not is_live_stream and start_off > 0.0) else 0.0
+                        bridge_kwargs = {
+                            "http_headers": s_meta.get("http_headers") or {},
+                            "track_id": s_meta.get("id") or fb.get("id"),
+                            "is_live": is_live_stream,
+                            "source_prefix": "yt",
+                            "proxy_url": yt_proxy or None,
+                        }
+                        if bridge_start > 0.0:
+                            bridge_kwargs["start_seconds"] = bridge_start
+                        bridge_url = bridge.register_stream(s_url, **bridge_kwargs)
                         found = await wavelink.Playable.search(bridge_url, node=self._target_lavalink_node())
                         cands = self._extract_lavalink_candidates(found)
                         loaded_playable = cands[0] if cands else None
                         if loaded_playable is not None:
                             loaded_bridge = True
+                            bridge_applied = bridge_start > 0.0
                     except Exception:
                         loaded_playable = None
-            return loaded_playable, loaded_bridge, s_url
+            return loaded_playable, loaded_bridge, s_url, bridge_applied
 
-        playable, used_bridge, stream_url = await _try_load_stream(stream_meta, effective_prefer_bridge)
+        playable, used_bridge, stream_url, bridge_applied_offset = await _try_load_stream(
+            stream_meta, effective_prefer_bridge
+        )
         if playable is None:
             alt_meta = await self.resolver.get_youtube_direct_stream(
-                yt_url, force_refresh=True, prefer_alt_client=True
+                yt_url, force_refresh=True, prefer_alt_client=not prefer_alt_client
             )
             if alt_meta and alt_meta.get("stream_url"):
-                alt_playable, alt_bridge, alt_url = await _try_load_stream(alt_meta, effective_prefer_bridge)
+                alt_playable, alt_bridge, alt_url, alt_applied = await _try_load_stream(
+                    alt_meta, effective_prefer_bridge
+                )
                 if alt_playable is not None:
                     stream_meta = alt_meta
                     playable = alt_playable
                     used_bridge = alt_bridge
                     stream_url = alt_url
+                    bridge_applied_offset = alt_applied
 
         if playable is None:
             return None
 
-        fb = fallback_item or {}
         vid_id = stream_meta.get("id") or fb.get("id")
         title_val = fb.get("title") or stream_meta.get("title") or "Unknown"
         uploader_val = fb.get("uploader") or stream_meta.get("uploader") or "Unknown"
@@ -1936,8 +1984,7 @@ class GuildPlayer:
             f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg" if vid_id else ""
         )
         web_val = fb.get("webpage_url") or stream_meta.get("webpage_url") or yt_url
-        start_off = float(fb.get("start_offset") or 0.0)
-        if start_off <= 0.0 and vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)):
+        if start_off <= 0.0 and not skip_sb and vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)):
             sb_off = self.resolver.get_cached_sponsorblock_offset(str(vid_id))
             if sb_off is not None:
                 start_off = sb_off
@@ -1953,6 +2000,7 @@ class GuildPlayer:
             "is_live": bool(stream_meta.get("is_live", False)),
             "start_offset": start_off,
             "_used_bridge": used_bridge,
+            "_bridge_applied_offset": bridge_applied_offset,
         }
         return playable, track_info
 
@@ -2086,7 +2134,7 @@ class GuildPlayer:
         exp_dur = int(next_item.get("expected_duration") or 0)
 
         cache_key = self._make_lavalink_cache_key(next_item)
-        if next_item.get("_force_refresh_http") or next_item.get("_prefer_bridge"):
+        if next_item.get("_force_refresh_http") or next_item.get("_prefer_bridge") or next_item.get("_prefer_alt_client"):
             self._pre_resolved_cache.pop(cache_key, None)
         else:
             now = time.monotonic()
@@ -2107,6 +2155,7 @@ class GuildPlayer:
                     next_item,
                     force_refresh=bool(next_item.get("_force_refresh_http")),
                     prefer_bridge=bool(next_item.get("_prefer_bridge")),
+                    prefer_alt_client=bool(next_item.get("_prefer_alt_client")),
                 )
                 if direct_res:
                     if store_cache and not direct_res[1].get("_used_bridge"):
@@ -2276,12 +2325,14 @@ class GuildPlayer:
                     "thumbnail": next_item.get("thumbnail") or getattr(playable, "artwork", None) or "",
                     "webpage_url": next_item.get("webpage_url") or yt_url,
                     "start_offset": next_item.get("start_offset") or 0.0,
+                    "_skip_sponsorblock": bool(next_item.get("_skip_sponsorblock")),
                 }
                 direct_res = await self._load_youtube_via_lavalink_http(
                     yt_url,
                     merged_fb,
                     force_refresh=bool(next_item.get("_force_refresh_http")),
                     prefer_bridge=bool(next_item.get("_prefer_bridge")),
+                    prefer_alt_client=bool(next_item.get("_prefer_alt_client")),
                 )
                 if direct_res:
                     if store_cache and not direct_res[1].get("_used_bridge"):
@@ -2340,13 +2391,22 @@ class GuildPlayer:
             offset = await self.resolver._fetch_sponsorblock_offset(vid_id)
             if offset < 3.0:
                 return
-            if self.stream_token != expected_token or self.is_manual_interruption:
-                return
-            if not self.is_lavalink_vc() or not self.vc_is_playing():
-                return
+            while True:
+                if self.stream_token != expected_token or self.is_manual_interruption:
+                    return
+                if not self.is_lavalink_vc() or not self.vc_is_playing():
+                    return
+                if getattr(self, "_current_used_bridge", False) or getattr(self, "_pending_seek_pos", None) is not None:
+                    return
+                started_at = float(getattr(self, "track_start_time", 0.0) or 0.0)
+                remaining = 1.5 - (time.time() - started_at)
+                if remaining <= 0.0:
+                    break
+                await asyncio.sleep(min(0.25, remaining))
             elapsed = self.get_elapsed_seconds()
             if elapsed < (offset - 1.0):
                 await self.voice_client.seek(int(offset * 1000))
+                self._bridge_time_offset = 0.0
                 self.track_start_time = time.time() - offset
                 if self.current:
                     self.current["start_offset"] = offset
@@ -2542,6 +2602,7 @@ class GuildPlayer:
                         self.current = None
                         self.current_meta = None
                         self._active_playable_id = None
+                        self._bridge_time_offset = 0.0
                         self.queue_event.clear()
 
                 if not next_item:
@@ -2610,6 +2671,7 @@ class GuildPlayer:
                         self.current = None
                         self.current_meta = None
                         self._active_playable_id = None
+                        self._bridge_time_offset = 0.0
                         if next_item.get("id"):
                             self._append_history({"id": next_item["id"]})
                         await asyncio.sleep(1.5)
@@ -2637,12 +2699,19 @@ class GuildPlayer:
                     self.play_next_event.clear()
                     self.is_manual_interruption = False
                     self._last_track_failed = False
+                    self._last_track_was_stuck = False
                     self._track_ended_with_error = False
                     self._last_track_exception_msg = ""
                     self._pending_seek_pos = None
                     self._pending_seek_at = 0.0
                     start_off = float(self.current.get("start_offset") or next_item.get("start_offset") or 0.0)
                     start_paused = bool(next_item.pop("_start_paused", False))
+                    if track_stream.get("_bridge_applied_offset") and start_off > 0.0:
+                        self._bridge_time_offset = start_off
+                        play_start_ms = 0
+                    else:
+                        self._bridge_time_offset = 0.0
+                        play_start_ms = max(0, int(start_off * 1000))
                     self.track_start_time = time.time() - start_off
                     self.pause_time = time.time() if start_paused else 0.0
                     self._active_playable_id = getattr(playable, "identifier", None)
@@ -2655,7 +2724,7 @@ class GuildPlayer:
                     try:
                         await self.voice_client.play(
                             playable,
-                            start=max(0, int(start_off * 1000)),
+                            start=play_start_ms,
                             volume=int(round(self.volume * 100)),
                             paused=start_paused,
                             filters=play_filters,
@@ -2666,12 +2735,20 @@ class GuildPlayer:
                         self.current = None
                         self.current_meta = None
                         self._active_playable_id = None
+                        self._bridge_time_offset = 0.0
                         await asyncio.sleep(1.5)
                         continue
 
                     vid_id = self.current.get("id")
                     self._record_play_stat(next_item)
-                    if start_off <= 0.0 and vid_id and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id)) and self.resolver.get_cached_sponsorblock_offset(str(vid_id)) is None:
+                    if (
+                        start_off <= 0.0
+                        and not next_item.get("_skip_sponsorblock")
+                        and not self._current_used_bridge
+                        and vid_id
+                        and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id))
+                        and self.resolver.get_cached_sponsorblock_offset(str(vid_id)) is None
+                    ):
                         asyncio.create_task(self._apply_background_sponsorblock(str(vid_id), curr_token))
 
                     if not (next_item.get("_lavalink_http_fallback") and self.panel_message):
@@ -2722,15 +2799,15 @@ class GuildPlayer:
                     elif (
                         getattr(self, "_track_ended_with_error", False)
                         and not self.is_manual_interruption
-                        and getattr(playable, "source", "") == "http"
-                        and next_item.get("_http_retry_count", 0) < 1
+                        and (getattr(playable, "source", "") == "http" or getattr(self, "_current_used_bridge", False))
+                        and next_item.get("_http_retry_count", 0) < (2 if getattr(self, "_last_track_was_stuck", False) else 1)
                     ):
+                        was_stuck = bool(getattr(self, "_last_track_was_stuck", False))
                         self._track_ended_with_error = False
+                        self._last_track_was_stuck = False
                         fb_url = (self.current or {}).get("webpage_url") or next_item.get("webpage_url") or ""
                         if fb_url and ("youtube.com" in fb_url or "youtu.be" in fb_url):
-                            wall_elapsed = max(0.0, (self.pause_time if self.pause_time > 0.0 else time.time()) - self.track_start_time)
-                            elapsed = max(self.get_elapsed_seconds(), int(wall_elapsed))
-                            exc_msg = getattr(self, "_last_track_exception_msg", "")
+                            retry_num = next_item.get("_http_retry_count", 0) + 1
                             retry_item = dict(next_item)
                             if self.current:
                                 retry_item["id"] = self.current.get("id") or retry_item.get("id")
@@ -2742,12 +2819,36 @@ class GuildPlayer:
                             retry_item["search_query"] = fb_url
                             retry_item["_lavalink_http_fallback"] = True
                             retry_item["_force_refresh_http"] = True
-                            retry_item["_http_retry_count"] = next_item.get("_http_retry_count", 0) + 1
+                            retry_item["_http_retry_count"] = retry_num
                             retry_item["_is_resumed_segment"] = True
-                            if "302" in exc_msg and elapsed < 5.0:
+                            if was_stuck:
                                 retry_item["_prefer_bridge"] = True
-                            elif elapsed >= 3.0:
-                                retry_item["start_offset"] = max(0, int(elapsed))
+                                retry_item["_prefer_alt_client"] = True
+                                if retry_num >= 2:
+                                    retry_item["start_offset"] = 0
+                                    retry_item["_skip_sponsorblock"] = True
+                                else:
+                                    last_pos_ms = getattr(self.voice_client, "_last_position", None)
+                                    if last_pos_ms is None:
+                                        last_pos_ms = getattr(self.voice_client, "position", 0) or 0
+                                    raw_last_pos_sec = max(0, int(int(last_pos_ms) // 1000))
+                                    bridge_off = float(getattr(self, "_bridge_time_offset", 0.0) or 0.0)
+                                    cur_start_off = float((self.current or {}).get("start_offset") or start_off or 0.0)
+                                    if raw_last_pos_sec > 0 or bridge_off > 0.0:
+                                        actual_elapsed = int(raw_last_pos_sec + bridge_off)
+                                        if cur_start_off > 0.0 and raw_last_pos_sec < int(cur_start_off) and getattr(self, "_pending_seek_pos", None) is None:
+                                            actual_elapsed = max(actual_elapsed, int(cur_start_off))
+                                    else:
+                                        actual_elapsed = int(cur_start_off)
+                                    retry_item["start_offset"] = actual_elapsed if actual_elapsed >= 3 else 0
+                            else:
+                                wall_elapsed = max(0.0, (self.pause_time if self.pause_time > 0.0 else time.time()) - self.track_start_time)
+                                elapsed = max(self.get_elapsed_seconds(), int(wall_elapsed))
+                                exc_msg = getattr(self, "_last_track_exception_msg", "")
+                                if "302" in exc_msg and elapsed < 5.0:
+                                    retry_item["_prefer_bridge"] = True
+                                elif elapsed >= 3.0:
+                                    retry_item["start_offset"] = max(0, int(elapsed))
                             self._consecutive_lavalink_failures = max(0, getattr(self, "_consecutive_lavalink_failures", 1) - 1)
                             async with self.lock:
                                 self.queue.insert(0, retry_item)
