@@ -566,42 +566,64 @@ class AudioBridge:
         completed_cleanly = False
         written_bytes = 0
         cancelled = False
+        sem_acquired = False
 
         try:
-            async with self._transcode_sem:
-                proc = await asyncio.create_subprocess_exec(
-                    *args,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                self._active_procs.add(proc)
+            try:
+                await asyncio.wait_for(self._transcode_sem.acquire(), timeout=15.0)
+                sem_acquired = True
+            except asyncio.TimeoutError:
+                logger.warning("AudioBridge transcode semaphore exhausted")
+                return web.Response(status=503, text="AudioBridge busy")
 
-                assert proc.stdout is not None
-                first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25.0)
-                if not first_chunk:
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        pass
-                    return web.Response(status=502, text="Upstream transcode returned empty stream")
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            self._active_procs.add(proc)
 
-                resp = web.StreamResponse(
-                    status=200,
-                    headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store", "Accept-Ranges": "none"},
-                )
-                await resp.prepare(request)
+            assert proc.stdout is not None
+            first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25.0)
+            if not first_chunk:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+                return web.Response(status=502, text="Upstream transcode returned empty stream")
 
-                if part_path:
-                    try:
-                        os.makedirs(self._cache_dir, exist_ok=True)
-                        fh = open(part_path, "wb")
-                    except Exception:
+            resp = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store", "Accept-Ranges": "none"},
+            )
+            await resp.prepare(request)
+
+            if part_path:
+                try:
+                    os.makedirs(self._cache_dir, exist_ok=True)
+                    fh = open(part_path, "wb")
+                except Exception:
+                    fh = None
+
+            chunk = first_chunk
+            while chunk:
+                if fh is not None:
+                    if written_bytes + len(chunk) > MAX_BRIDGE_CACHE_BYTES:
+                        try:
+                            fh.close()
+                        except Exception:
+                            pass
                         fh = None
-
-                chunk = first_chunk
-                while chunk:
-                    if fh is not None:
-                        if written_bytes + len(chunk) > MAX_BRIDGE_CACHE_BYTES:
+                        try:
+                            if os.path.isfile(part_path):
+                                os.remove(part_path)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            fh.write(chunk)
+                            written_bytes += len(chunk)
+                        except Exception:
                             try:
                                 fh.close()
                             except Exception:
@@ -612,31 +634,24 @@ class AudioBridge:
                                     os.remove(part_path)
                             except Exception:
                                 pass
-                        else:
-                            try:
-                                fh.write(chunk)
-                                written_bytes += len(chunk)
-                            except Exception:
-                                try:
-                                    fh.close()
-                                except Exception:
-                                    pass
-                                fh = None
-                                try:
-                                    if os.path.isfile(part_path):
-                                        os.remove(part_path)
-                                except Exception:
-                                    pass
-                    await resp.write(chunk)
-                    chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25.0)
+                await resp.write(chunk)
+                chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25.0)
 
-                try:
-                    rc = await asyncio.wait_for(proc.wait(), timeout=5.0)
-                except asyncio.TimeoutError:
-                    rc = -1
-                completed_cleanly = (rc == 0)
+            try:
+                rc = await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                rc = -1
+            completed_cleanly = (rc == 0)
+            if completed_cleanly:
                 await resp.write_eof()
                 return resp
+            logger.warning("AudioBridge FFmpeg exited abnormally (rc=%s) for track=%s", rc, entry.get("track_id"))
+            if getattr(request, "transport", None) is not None:
+                try:
+                    request.transport.close()
+                except Exception:
+                    pass
+            return resp
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -644,7 +659,14 @@ class AudioBridge:
             return resp if resp is not None else web.Response(status=499)
         except asyncio.TimeoutError:
             logger.warning("AudioBridge stream read timed out")
-            return resp if resp is not None else web.Response(status=504, text="Upstream stream timed out")
+            if resp is not None:
+                if getattr(request, "transport", None) is not None:
+                    try:
+                        request.transport.close()
+                    except Exception:
+                        pass
+                return resp
+            return web.Response(status=504, text="Upstream stream timed out")
         except Exception as e:
             err_lower = str(e).lower()
             err_type = type(e).__name__.lower()
@@ -655,8 +677,20 @@ class AudioBridge:
             ):
                 return resp if resp is not None else web.Response(status=499)
             logger.warning("AudioBridge stream error: %s", e)
-            return resp if resp is not None else web.Response(status=502, text="Upstream transcode error")
+            if resp is not None:
+                if getattr(request, "transport", None) is not None:
+                    try:
+                        request.transport.close()
+                    except Exception:
+                        pass
+                return resp
+            return web.Response(status=502, text="Upstream transcode error")
         finally:
+            if sem_acquired:
+                try:
+                    self._transcode_sem.release()
+                except Exception:
+                    pass
             if proc is not None:
                 self._active_procs.discard(proc)
             if proc is not None and proc.returncode is None:

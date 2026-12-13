@@ -1,5 +1,6 @@
 import os
 import sys
+import copy
 import contextlib
 import logging
 import asyncio
@@ -45,6 +46,62 @@ if not discord.opus.is_loaded():
             pass
 
 _DYING_TASKS: Set[asyncio.Task] = set()
+_BENIGN_DISCORD_ERROR_CODES = (10008, 10015, 10062, 40060, 50027)
+
+
+def _is_benign_discord_error(err: Exception) -> bool:
+    code = getattr(err, "code", None)
+    if code in _BENIGN_DISCORD_ERROR_CODES:
+        return True
+    err_str = str(err)
+    return any(str(c) in err_str for c in _BENIGN_DISCORD_ERROR_CODES)
+
+
+async def _safe_interaction_reply(
+    interaction: discord.Interaction,
+    *,
+    content: Optional[str] = None,
+    embed: Optional[discord.Embed] = None,
+    view: Optional[discord.ui.View] = None,
+    ephemeral: bool = True,
+    allowed_mentions: Optional[discord.AllowedMentions] = None,
+    edit: bool = False,
+) -> None:
+    try:
+        kwargs: Dict[str, Any] = {}
+        if content is not None:
+            kwargs["content"] = content
+        if embed is not None:
+            kwargs["embed"] = embed
+        if view is not None:
+            kwargs["view"] = view
+        elif edit:
+            kwargs["view"] = None
+        if edit:
+            if not interaction.response.is_done():
+                await interaction.response.edit_message(**kwargs)
+            else:
+                await interaction.edit_original_response(**kwargs)
+            return
+        kwargs["ephemeral"] = ephemeral
+        if allowed_mentions is not None:
+            kwargs["allowed_mentions"] = allowed_mentions
+        elif not ephemeral:
+            kwargs["allowed_mentions"] = discord.AllowedMentions.none()
+        if not interaction.response.is_done():
+            await interaction.response.send_message(**kwargs)
+        else:
+            await interaction.followup.send(**kwargs)
+    except (discord.NotFound, discord.HTTPException):
+        pass
+
+
+async def _safe_interaction_modal(interaction: discord.Interaction, modal: discord.ui.Modal) -> bool:
+    try:
+        await interaction.response.send_modal(modal)
+        return True
+    except (discord.NotFound, discord.HTTPException):
+        return False
 
 EQ_PRESETS = {
     "flat": "",
@@ -269,6 +326,11 @@ class SkipToModal(discord.ui.Modal):
         )
         self.add_item(self.index_input)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        if isinstance(error, (discord.NotFound, discord.HTTPException)) and _is_benign_discord_error(error):
+            return
+        await super().on_error(interaction, error)
+
     async def on_submit(self, interaction: discord.Interaction):
         if hasattr(self.player.bot, "get_guild_locale"):
             loc = self.player.bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
@@ -286,12 +348,13 @@ class SkipToModal(discord.ui.Modal):
                     "en_US": "You must be in the same voice channel as the bot.",
                     "ja_JP": "ボットと同じボイスチャンネルにいる必要があります。"
                 }
-                return await interaction.response.send_message(msgs.get(loc, "You must be in the bot's voice channel."), ephemeral=True)
+                return await _safe_interaction_reply(interaction, content=msgs.get(loc, "You must be in the bot's voice channel."), ephemeral=True)
             dj_vc = None if (not listeners and not self.player.auto_disconnect) else vc_ch
             dj_ok, dj_role_id = _has_dj_permission(self.player.bot, interaction.guild, interaction.user, dj_vc)
             if not dj_ok and dj_role_id:
-                return await interaction.response.send_message(
-                    self.player.bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>"),
+                return await _safe_interaction_reply(
+                    interaction,
+                    content=self.player.bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>"),
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -305,7 +368,12 @@ class SkipToModal(discord.ui.Modal):
                 "en_US": "Please enter a valid number!",
                 "ja_JP": "有効な数値を入力してください！"
             }
-            return await interaction.response.send_message(msgs.get(loc, "Invalid number!"), ephemeral=True)
+            return await _safe_interaction_reply(interaction, content=msgs.get(loc, "Invalid number!"), ephemeral=True)
+
+        try:
+            await interaction.response.defer(ephemeral=False)
+        except (discord.NotFound, discord.HTTPException):
+            return
 
         err_msg = None
         async with self.player.lock:
@@ -342,7 +410,7 @@ class SkipToModal(discord.ui.Modal):
                     self.player.stop_current()
 
         if err_msg:
-            return await interaction.response.send_message(err_msg, ephemeral=True)
+            return await _safe_interaction_reply(interaction, content=err_msg, ephemeral=True)
 
         self.player.ensure_audio_task()
         msgs = {
@@ -351,8 +419,9 @@ class SkipToModal(discord.ui.Modal):
             "en_US": f"Skipped to track #{target_index}.",
             "ja_JP": f"#{target_index} 曲目へジャンプしました。"
         }
-        await interaction.response.send_message(
-            f"{interaction.user.mention} {msgs.get(loc, 'Skipped.')}",
+        await _safe_interaction_reply(
+            interaction,
+            content=f"{interaction.user.mention} {msgs.get(loc, 'Skipped.')}",
             ephemeral=False,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -396,7 +465,7 @@ class EQSelect(discord.ui.Select):
                 )
                 view = discord.ui.View()
                 view.add_item(discord.ui.Button(label=self.player.bot.i18n.get("PATREON_BTN_LABEL", loc), url=patreon_url, style=discord.ButtonStyle.link))
-                return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+                return await _safe_interaction_reply(interaction, embed=embed, view=view, ephemeral=True)
 
         await self.player.set_eq(selected)
         if selected != "flat":
@@ -404,8 +473,9 @@ class EQSelect(discord.ui.Select):
         else:
             self.player.eq_enabled_by = None
         label = EQ_LABELS.get(loc, EQ_LABELS["zh_TW"])[selected]
-        await interaction.followup.send(
-            self.player.bot.i18n.get("CMD_EQ_SET", loc, label=label),
+        await _safe_interaction_reply(
+            interaction,
+            content=self.player.bot.i18n.get("CMD_EQ_SET", loc, label=label),
             ephemeral=True,
         )
 
@@ -466,9 +536,8 @@ class PlayerControls(discord.ui.View):
         return self.player.locale
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
-        if isinstance(error, (discord.NotFound, discord.HTTPException)):
-            if getattr(error, "code", None) == 10062 or "10062" in str(error):
-                return
+        if isinstance(error, (discord.NotFound, discord.HTTPException)) and _is_benign_discord_error(error):
+            return
         await super().on_error(interaction, error, item)
 
     async def _safe_send(
@@ -480,24 +549,14 @@ class PlayerControls(discord.ui.View):
         ephemeral: bool = True,
         allowed_mentions: Optional[discord.AllowedMentions] = None,
     ):
-        try:
-            kwargs: Dict[str, Any] = {"ephemeral": ephemeral}
-            if content is not None:
-                kwargs["content"] = content
-            if embed is not None:
-                kwargs["embed"] = embed
-            if view is not None:
-                kwargs["view"] = view
-            if allowed_mentions is not None:
-                kwargs["allowed_mentions"] = allowed_mentions
-            elif not ephemeral:
-                kwargs["allowed_mentions"] = discord.AllowedMentions.none()
-            if not interaction.response.is_done():
-                await interaction.response.send_message(**kwargs)
-            else:
-                await interaction.followup.send(**kwargs)
-        except (discord.NotFound, discord.HTTPException):
-            pass
+        await _safe_interaction_reply(
+            interaction,
+            content=content,
+            embed=embed,
+            view=view,
+            ephemeral=ephemeral,
+            allowed_mentions=allowed_mentions,
+        )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         loc = self._resolve_loc(interaction)
@@ -511,7 +570,7 @@ class PlayerControls(discord.ui.View):
                         "en_US": "You must be in the same voice channel as the bot to control playback.",
                         "ja_JP": "再生を操作するにはボットと同じボイスチャンネルにいる必要があります。"
                     }
-                    await interaction.response.send_message(msgs.get(loc, "You must be in the bot's voice channel."), ephemeral=True)
+                    await self._safe_send(interaction, msgs.get(loc, "You must be in the bot's voice channel."), ephemeral=True)
                     return False
 
         if hasattr(self.player.bot, "security_gateway"):
@@ -521,7 +580,7 @@ class PlayerControls(discord.ui.View):
             if not ok:
                 i18n = self.player.bot.i18n
                 msg = i18n.get("RATE_LIMITED", loc, time=f"{remaining:.1f}")
-                await interaction.response.send_message(msg, ephemeral=True)
+                await self._safe_send(interaction, msg, ephemeral=True)
                 return False
 
         clicked_id = (interaction.data or {}).get("custom_id") if isinstance(interaction.data, dict) else None
@@ -536,7 +595,8 @@ class PlayerControls(discord.ui.View):
             dj_ok, dj_role_id = _has_dj_permission(self.player.bot, interaction.guild, interaction.user, dj_vc)
             if not dj_ok and dj_role_id:
                 msg = self.player.bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>")
-                await interaction.response.send_message(
+                await self._safe_send(
+                    interaction,
                     msg,
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
@@ -559,7 +619,7 @@ class PlayerControls(discord.ui.View):
                 "en_US": "Not connected to any voice channel.",
                 "ja_JP": "ボイスチャンネルに接続されていません。"
             }
-            return await interaction.response.send_message(msgs.get(loc, "Not connected."), ephemeral=True)
+            return await self._safe_send(interaction, msgs.get(loc, "Not connected."), ephemeral=True)
         if self.player.vc_is_paused():
             try:
                 await interaction.response.defer(ephemeral=False)
@@ -579,7 +639,7 @@ class PlayerControls(discord.ui.View):
                 return await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
             await self._safe_send(interaction, f"{interaction.user.mention} {i18n.get('CMD_PAUSED', loc)}", ephemeral=False)
         else:
-            await interaction.response.send_message(i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
+            await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
             return
         asyncio.create_task(self.player.update_panel_inplace(force=True))
 
@@ -613,7 +673,7 @@ class PlayerControls(discord.ui.View):
     async def queue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         loc = self._resolve_loc(interaction)
         paginator = QueuePaginator(self.player.queue, self.player.current, locale=loc)
-        await interaction.response.send_message(embed=paginator.make_embed(), view=paginator, ephemeral=True)
+        await self._safe_send(interaction, embed=paginator.make_embed(), view=paginator, ephemeral=True)
         try:
             paginator.message = await interaction.original_response()
         except Exception:
@@ -665,12 +725,16 @@ class PlayerControls(discord.ui.View):
                 "en_US": "Queue is empty.",
                 "ja_JP": "キューが空です。"
             }
-            return await interaction.response.send_message(msgs.get(loc, "Queue empty."), ephemeral=True)
-        await interaction.response.send_modal(SkipToModal(self.player, locale=loc))
+            return await self._safe_send(interaction, msgs.get(loc, "Queue empty."), ephemeral=True)
+        await _safe_interaction_modal(interaction, SkipToModal(self.player, locale=loc))
 
     @discord.ui.button(label="打亂", style=discord.ButtonStyle.secondary, row=1)
     async def shuffle_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         loc = self._resolve_loc(interaction)
+        try:
+            await interaction.response.defer(ephemeral=False)
+        except (discord.NotFound, discord.HTTPException):
+            return
         enough = True
         async with self.player.lock:
             if len(self.player.queue) < 2:
@@ -684,18 +748,14 @@ class PlayerControls(discord.ui.View):
                 "en_US": "Not enough tracks to shuffle.",
                 "ja_JP": "シャッフルできる曲が足りません。"
             }
-            return await interaction.response.send_message(msgs.get(loc, "Not enough tracks."), ephemeral=True)
+            return await self._safe_send(interaction, msgs.get(loc, "Not enough tracks."), ephemeral=True)
         msgs = {
             "zh_TW": "已隨機打亂佇列順序。",
             "zh_CN": "已随机打乱队列顺序。",
             "en_US": "Queue shuffled.",
             "ja_JP": "キューの曲順をシャッフルしました。"
         }
-        await interaction.response.send_message(
-            f"{interaction.user.mention} {msgs.get(loc, 'Shuffled.')}",
-            ephemeral=False,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self._safe_send(interaction, f"{interaction.user.mention} {msgs.get(loc, 'Shuffled.')}", ephemeral=False)
         asyncio.create_task(self.player.update_panel_inplace(force=True))
 
     @discord.ui.button(label="-15s", style=discord.ButtonStyle.secondary, row=2)
@@ -703,7 +763,7 @@ class PlayerControls(discord.ui.View):
         loc = self._resolve_loc(interaction)
         i18n = self.player.bot.i18n
         if not self.player.voice_client or not self.player.current:
-            return await interaction.response.send_message(i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
+            return await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
         if self.player.current.get("is_live") or getattr(self.player, "_current_used_bridge", False) or (self.player.is_lavalink_vc() and not getattr(getattr(self.player.voice_client, "current", None), "is_seekable", True)):
             live_msgs = {
                 "zh_TW": "目前串流不支援進度跳轉。",
@@ -711,7 +771,7 @@ class PlayerControls(discord.ui.View):
                 "en_US": "This stream cannot be seeked.",
                 "ja_JP": "このストリームはシークできません。"
             }
-            return await interaction.response.send_message(live_msgs.get(loc, "Live stream."), ephemeral=True)
+            return await self._safe_send(interaction, live_msgs.get(loc, "Live stream."), ephemeral=True)
         current_pos = self.player.get_elapsed_seconds()
         new_pos = max(0, current_pos - 15)
         try:
@@ -732,7 +792,7 @@ class PlayerControls(discord.ui.View):
         loc = self._resolve_loc(interaction)
         i18n = self.player.bot.i18n
         if not self.player.voice_client or not self.player.current:
-            return await interaction.response.send_message(i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
+            return await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
         if self.player.current.get("is_live") or getattr(self.player, "_current_used_bridge", False) or (self.player.is_lavalink_vc() and not getattr(getattr(self.player.voice_client, "current", None), "is_seekable", True)):
             live_msgs = {
                 "zh_TW": "目前串流不支援進度跳轉。",
@@ -740,7 +800,7 @@ class PlayerControls(discord.ui.View):
                 "en_US": "This stream cannot be seeked.",
                 "ja_JP": "このストリームはシークできません。"
             }
-            return await interaction.response.send_message(live_msgs.get(loc, "Live stream."), ephemeral=True)
+            return await self._safe_send(interaction, live_msgs.get(loc, "Live stream."), ephemeral=True)
         current_pos = self.player.get_elapsed_seconds()
         dur = _sanitize_duration_sec(self.player.current.get("duration"))
         new_pos = current_pos + 15
@@ -773,10 +833,7 @@ class PlayerControls(discord.ui.View):
             "en_US": f"Loop mode set to: {labels[self.player.loop_mode]}",
             "ja_JP": f"ループモードを {labels[self.player.loop_mode]} に設定しました"
         }
-        await interaction.response.send_message(
-            msgs.get(loc, "Loop mode updated."),
-            ephemeral=True,
-        )
+        await self._safe_send(interaction, msgs.get(loc, "Loop mode updated."), ephemeral=True)
         asyncio.create_task(self.player.update_panel_inplace(force=True))
 
     @discord.ui.button(label="自動續播", style=discord.ButtonStyle.secondary, row=2)
@@ -793,10 +850,7 @@ class PlayerControls(discord.ui.View):
             "en_US": f"Autoplay {'enabled' if self.player.autoplay else 'disabled'}.",
             "ja_JP": f"自動連続再生を{'有効' if self.player.autoplay else '無効'}にしました。"
         }
-        await interaction.response.send_message(
-            msgs.get(loc, "Autoplay updated."),
-            ephemeral=True,
-        )
+        await self._safe_send(interaction, msgs.get(loc, "Autoplay updated."), ephemeral=True)
         asyncio.create_task(self.player.update_panel_inplace(force=True))
 
     @discord.ui.button(label="音量 -10%", style=discord.ButtonStyle.secondary, row=3)
@@ -898,6 +952,11 @@ class QueuePaginator(discord.ui.View):
             except Exception:
                 pass
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
+        if isinstance(error, (discord.NotFound, discord.HTTPException)) and _is_benign_discord_error(error):
+            return
+        await super().on_error(interaction, error, item)
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         client = interaction.client
         if hasattr(client, "security_gateway"):
@@ -906,7 +965,7 @@ class QueuePaginator(discord.ui.View):
             )
             if not ok:
                 msg = client.i18n.get("RATE_LIMITED", self.locale, time=f"{remaining:.1f}") if hasattr(client, "i18n") else f"Please wait {remaining:.1f}s."
-                await interaction.response.send_message(msg, ephemeral=True)
+                await _safe_interaction_reply(interaction, content=msg, ephemeral=True)
                 return False
         return True
 
@@ -949,14 +1008,14 @@ class QueuePaginator(discord.ui.View):
         if self.page > 0:
             self.page -= 1
         self.update_buttons()
-        await interaction.response.edit_message(embed=self.make_embed(), view=self)
+        await _safe_interaction_reply(interaction, embed=self.make_embed(), view=self, edit=True)
 
     @discord.ui.button(label="下一頁", style=discord.ButtonStyle.secondary)
     async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self.page < self.max_page - 1:
             self.page += 1
         self.update_buttons()
-        await interaction.response.edit_message(embed=self.make_embed(), view=self)
+        await _safe_interaction_reply(interaction, embed=self.make_embed(), view=self, edit=True)
 
 class GuildPlayer:
     def __init__(self, bot, guild_id: int, resolver):
@@ -1000,6 +1059,7 @@ class GuildPlayer:
         self._vc_status_gen: int = 0
         self._pre_resolved_cache: Dict[str, tuple[float, Any, Dict[str, Any]]] = {}
         self._consecutive_lavalink_failures: int = 0
+        self._consecutive_autoplay_empty: int = 0
         self._autoplay_paused: bool = False
         self._track_stuck_pending_stop: bool = False
         self._last_track_was_stuck: bool = False
@@ -1023,6 +1083,7 @@ class GuildPlayer:
     def reset_autoplay_breaker(self) -> None:
         self._autoplay_paused = False
         self._consecutive_lavalink_failures = 0
+        self._consecutive_autoplay_empty = 0
 
     def _target_lavalink_node(self):
         vc = self.voice_client
@@ -1038,7 +1099,7 @@ class GuildPlayer:
     def _build_lavalink_filters(self, base_filters=None):
         if wavelink is None:
             return None
-        filters = base_filters if base_filters is not None else wavelink.Filters()
+        filters = copy.deepcopy(base_filters) if base_filters is not None else wavelink.Filters()
         bands = LAVALINK_EQ_PRESETS.get(self.current_eq, [])
         if bands:
             filters.equalizer.set(bands=bands)
@@ -1179,8 +1240,8 @@ class GuildPlayer:
         if self.is_lavalink_vc(vc):
             try:
                 await vc.set_volume(int(round(new_vol * 100)))
-            except Exception:
-                pass
+            except Exception as ex:
+                logging.getLogger("discord.player").warning("Lavalink set_volume failed in guild %s: %s", self.guild_id, ex)
         elif getattr(vc, "source", None):
             vc.source.volume = new_vol
 
@@ -1191,7 +1252,8 @@ class GuildPlayer:
         lock = getattr(self, "_filter_lock", None)
         async with (lock if lock is not None else contextlib.nullcontext()):
             try:
-                filters = vc.filters
+                base = getattr(vc, "filters", None)
+                filters = copy.deepcopy(base) if base is not None else wavelink.Filters()
                 bands = LAVALINK_EQ_PRESETS.get(eq_name, [])
                 if bands:
                     filters.equalizer.set(bands=bands)
@@ -1208,7 +1270,8 @@ class GuildPlayer:
         lock = getattr(self, "_filter_lock", None)
         async with (lock if lock is not None else contextlib.nullcontext()):
             try:
-                filters = vc.filters
+                base = getattr(vc, "filters", None)
+                filters = copy.deepcopy(base) if base is not None else wavelink.Filters()
                 filters.timescale.reset()
                 filters.rotation.reset()
                 filters.karaoke.reset()
@@ -1231,10 +1294,9 @@ class GuildPlayer:
         if filter_name not in FILTER_LABELS["zh_TW"]:
             return
         self.current_filter = filter_name
-        if self.is_lavalink_vc():
-            if self.vc_is_connected():
-                await self.apply_lavalink_filter(filter_name)
-            await self.update_panel_inplace(force=True)
+        if self.is_lavalink_vc() and self.vc_is_connected():
+            await self.apply_lavalink_filter(filter_name)
+        await self.update_panel_inplace(force=True)
 
     @staticmethod
     def _format_voice_status(icon: str, title: Any) -> str:
@@ -1355,11 +1417,14 @@ class GuildPlayer:
         except Exception:
             pass
 
-    async def _safe_vc_stop(self, vc):
+    async def _safe_vc_stop(self, vc, expected_token: Optional[int] = None):
+        if expected_token is not None and expected_token != self.stream_token:
+            return
         try:
             await vc.stop()
         except Exception:
-            self.play_next_event.set()
+            if expected_token is None or expected_token == self.stream_token:
+                self.play_next_event.set()
 
     @staticmethod
     async def _safe_vc_pause_call(vc, paused: bool):
@@ -1441,15 +1506,11 @@ class GuildPlayer:
 
     def stop_current(self):
         self.is_manual_interruption = True
-        if self.panel_view and not self.panel_view.is_finished():
-            try:
-                self.panel_view.stop()
-            except Exception:
-                pass
         vc = self.voice_client
         if vc and (self.vc_is_playing(vc) or self.vc_is_paused(vc)):
             if self.is_lavalink_vc(vc):
-                asyncio.create_task(self._safe_vc_stop(vc))
+                tok = self.stream_token
+                asyncio.create_task(self._safe_vc_stop(vc, expected_token=tok))
             else:
                 try:
                     vc.stop()
@@ -1461,8 +1522,10 @@ class GuildPlayer:
             return False
         if self.current.get("is_live") or getattr(self, "_current_used_bridge", False):
             return False
-        if self.is_lavalink_vc() and not getattr(getattr(self.voice_client, "current", None), "is_seekable", True):
-            return False
+        if self.is_lavalink_vc():
+            vc_cur = getattr(self.voice_client, "current", None)
+            if vc_cur is None or not getattr(vc_cur, "is_seekable", True):
+                return False
         seconds = max(0, int(seconds))
         dur = _sanitize_duration_sec(self.current.get("duration"))
         if dur > 0:
@@ -1559,7 +1622,9 @@ class GuildPlayer:
             await self.update_panel_inplace(force=True)
             return
         elapsed = self.get_elapsed_seconds()
-        await self.seek(elapsed)
+        ok = await self.seek(elapsed)
+        if not ok:
+            await self.update_panel_inplace(force=True)
 
     def _make_after_callback(self, token: int):
         def _cb(error):
@@ -1593,8 +1658,14 @@ class GuildPlayer:
                     "en_US": "Not connected to a voice channel.",
                     "ja_JP": "ボイスチャンネルに接続されていません。"
                 }
-                await interaction.response.send_message(msgs.get(loc, "Not connected."), ephemeral=True)
+                await _safe_interaction_reply(interaction, content=msgs.get(loc, "Not connected."), ephemeral=True)
             return
+
+        if interaction and not interaction.response.is_done():
+            try:
+                await interaction.response.defer(ephemeral=False)
+            except (discord.NotFound, discord.HTTPException):
+                pass
 
         prev_item = None
         async with self.lock:
@@ -1649,7 +1720,7 @@ class GuildPlayer:
                     "en_US": "No previous track history.",
                     "ja_JP": "再生履歴がありません。"
                 }
-                await interaction.response.send_message(msgs.get(loc, "No history."), ephemeral=True)
+                await _safe_interaction_reply(interaction, content=msgs.get(loc, "No history."), ephemeral=True)
             return
 
         if interaction:
@@ -1661,14 +1732,13 @@ class GuildPlayer:
                 "ja_JP": f"前の曲を再生します：{prev_title}"
             }
             text = msgs.get(loc, f"Playing previous: {prev_title}")
-            if interaction.type == discord.InteractionType.component:
-                await interaction.response.send_message(
-                    f"{interaction.user.mention} {text}",
-                    ephemeral=False,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await interaction.response.send_message(text, allowed_mentions=discord.AllowedMentions.none())
+            msg_out = f"{interaction.user.mention} {text}" if interaction.type == discord.InteractionType.component else text
+            await _safe_interaction_reply(
+                interaction,
+                content=msg_out,
+                ephemeral=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     async def process_skip(self, interaction: discord.Interaction):
         if hasattr(self.bot, "get_guild_locale"):
@@ -1682,7 +1752,7 @@ class GuildPlayer:
                 "en_US": "No music is currently playing.",
                 "ja_JP": "現在再生中の曲はありません。"
             }
-            return await interaction.response.send_message(msgs.get(loc, "No music playing."), ephemeral=True)
+            return await _safe_interaction_reply(interaction, content=msgs.get(loc, "No music playing."), ephemeral=True)
 
         user = interaction.user
         is_owner = False
@@ -1694,6 +1764,11 @@ class GuildPlayer:
             elif owner_ids:
                 is_owner = (user.id in owner_ids)
             else:
+                if not interaction.response.is_done():
+                    try:
+                        await interaction.response.defer(ephemeral=False)
+                    except (discord.NotFound, discord.HTTPException):
+                        pass
                 is_owner = await self.bot.is_owner(user)
         except Exception:
             is_owner = False
@@ -1722,8 +1797,10 @@ class GuildPlayer:
                 "en_US": f"{r_str} <@{user.id}> force-skipped the track.",
                 "ja_JP": f"{r_str} <@{user.id}> が曲をスキップしました。"
             }
-            return await interaction.response.send_message(
-                msgs.get(loc, "Skipped track."),
+            return await _safe_interaction_reply(
+                interaction,
+                content=msgs.get(loc, "Skipped track."),
+                ephemeral=False,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
@@ -1735,7 +1812,7 @@ class GuildPlayer:
                 "en_US": "You must be in the voice channel to skip or vote.",
                 "ja_JP": "スキップまたは投票を行うには同じボイスチャンネルにいる必要があります。"
             }
-            return await interaction.response.send_message(msgs.get(loc, "You must be in the voice channel to skip."), ephemeral=True)
+            return await _safe_interaction_reply(interaction, content=msgs.get(loc, "You must be in the voice channel to skip."), ephemeral=True)
 
         total_listeners = len(listeners)
         if total_listeners <= 1:
@@ -1749,7 +1826,7 @@ class GuildPlayer:
                 "en_US": "Skipped track.",
                 "ja_JP": "曲をスキップしました。"
             }
-            return await interaction.response.send_message(msgs.get(loc, "Skipped."))
+            return await _safe_interaction_reply(interaction, content=msgs.get(loc, "Skipped."), ephemeral=False)
 
         required_votes = math.ceil(total_listeners / 2)
         if user.id in self.skip_votes:
@@ -1759,7 +1836,7 @@ class GuildPlayer:
                 "en_US": f"You already voted! ({len(self.skip_votes)}/{required_votes})",
                 "ja_JP": f"既に投票済みです！(現在: {len(self.skip_votes)}/{required_votes})"
             }
-            return await interaction.response.send_message(msgs.get(loc, "Already voted."), ephemeral=True)
+            return await _safe_interaction_reply(interaction, content=msgs.get(loc, "Already voted."), ephemeral=True)
 
         self.skip_votes.add(user.id)
         current_votes = len(self.skip_votes)
@@ -1774,7 +1851,7 @@ class GuildPlayer:
                 "en_US": f"Vote passed! ({current_votes}/{required_votes}) Skipped track.",
                 "ja_JP": f"投票が可決されました！({current_votes}/{required_votes}) 曲をスキップします。"
             }
-            return await interaction.response.send_message(msgs.get(loc, "Vote passed."))
+            return await _safe_interaction_reply(interaction, content=msgs.get(loc, "Vote passed."), ephemeral=False)
         else:
             msgs = {
                 "zh_TW": f"跳過投票已記錄：目前 {current_votes}/{required_votes} 票。",
@@ -1782,7 +1859,7 @@ class GuildPlayer:
                 "en_US": f"Skip vote registered: {current_votes}/{required_votes}.",
                 "ja_JP": f"スキップ投票を受け付けました：現在 {current_votes}/{required_votes} 票。"
             }
-            return await interaction.response.send_message(msgs.get(loc, "Vote recorded."))
+            return await _safe_interaction_reply(interaction, content=msgs.get(loc, "Vote recorded."), ephemeral=False)
 
     def _rank_lavalink_candidates(
         self,
@@ -1886,6 +1963,7 @@ class GuildPlayer:
         force_refresh: bool = False,
         prefer_bridge: bool = False,
         prefer_alt_client: bool = False,
+        allow_bridge: bool = True,
     ) -> Optional[tuple[Any, Dict[str, Any]]]:
         if wavelink is None or not yt_url or not hasattr(self.resolver, "get_youtube_direct_stream"):
             return None
@@ -1910,6 +1988,8 @@ class GuildPlayer:
 
         yt_proxy = getattr(self.resolver, "yt_proxy", "") or ""
         effective_prefer_bridge = bool(prefer_bridge or yt_proxy)
+        if effective_prefer_bridge and not allow_bridge:
+            return None
 
         async def _try_load_stream(s_meta: Optional[Dict[str, Any]], use_bridge_only: bool):
             if not s_meta or not s_meta.get("stream_url"):
@@ -1927,7 +2007,7 @@ class GuildPlayer:
                 except Exception:
                     loaded_playable = None
 
-            if loaded_playable is None:
+            if loaded_playable is None and allow_bridge:
                 bridge = getattr(self.bot, "audio_bridge", None)
                 if bridge and bridge.is_running:
                     try:
@@ -2063,7 +2143,10 @@ class GuildPlayer:
             if not any(d in q.lower() for d in ("youtube.com", "youtu.be", "soundcloud.com")):
                 return None
             try:
-                found = await wavelink.Playable.search(q, node=self._target_lavalink_node())
+                found = await asyncio.wait_for(
+                    wavelink.Playable.search(q, node=self._target_lavalink_node()),
+                    timeout=10.0,
+                )
             except Exception:
                 return None
 
@@ -2100,11 +2183,17 @@ class GuildPlayer:
 
         clean_q = self.resolver.clean_for_search(q) or q
         target_node = self._target_lavalink_node()
-        ytm_res, yt_res = await asyncio.gather(
-            wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTubeMusic, node=target_node),
-            wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTube, node=target_node),
-            return_exceptions=True,
-        )
+        try:
+            ytm_res, yt_res = await asyncio.wait_for(
+                asyncio.gather(
+                    wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTubeMusic, node=target_node),
+                    wavelink.Playable.search(clean_q, source=wavelink.TrackSource.YouTube, node=target_node),
+                    return_exceptions=True,
+                ),
+                timeout=10.0,
+            )
+        except Exception:
+            return None
 
         best_cand = None
         best_score = -999999
@@ -2116,10 +2205,13 @@ class GuildPlayer:
 
         if best_cand is None or best_score < 3000:
             try:
-                retry_found = await wavelink.Playable.search(
-                    f"{clean_q} official audio",
-                    source=wavelink.TrackSource.YouTubeMusic,
-                    node=target_node,
+                retry_found = await asyncio.wait_for(
+                    wavelink.Playable.search(
+                        f"{clean_q} official audio",
+                        source=wavelink.TrackSource.YouTubeMusic,
+                        node=target_node,
+                    ),
+                    timeout=10.0,
                 )
                 retry_cands = self._extract_lavalink_candidates(retry_found)
                 cand, sc = self._rank_lavalink_candidates(retry_cands, q, 0, "", "", is_ytm=True)
@@ -2179,6 +2271,7 @@ class GuildPlayer:
                     force_refresh=bool(next_item.get("_force_refresh_http")),
                     prefer_bridge=bool(next_item.get("_prefer_bridge")),
                     prefer_alt_client=bool(next_item.get("_prefer_alt_client")),
+                    allow_bridge=not store_cache,
                 )
                 if direct_res:
                     if store_cache and not direct_res[1].get("_used_bridge"):
@@ -2313,7 +2406,7 @@ class GuildPlayer:
                     except Exception:
                         playable = None
 
-                if playable is None:
+                if playable is None and not store_cache:
                     bridge = getattr(self.bot, "audio_bridge", None)
                     if bridge and bridge.is_running:
                         try:
@@ -2356,11 +2449,14 @@ class GuildPlayer:
                     force_refresh=bool(next_item.get("_force_refresh_http")),
                     prefer_bridge=bool(next_item.get("_prefer_bridge")),
                     prefer_alt_client=bool(next_item.get("_prefer_alt_client")),
+                    allow_bridge=not store_cache,
                 )
                 if direct_res:
                     if store_cache and not direct_res[1].get("_used_bridge"):
                         self._store_pre_resolved(cache_key, direct_res[0], direct_res[1])
                     return direct_res
+                if store_cache:
+                    return None
                 logging.getLogger("discord.player").warning(
                     "Direct YouTube extraction failed for %s; skipping unavailable track.",
                     yt_url,
@@ -2481,13 +2577,20 @@ class GuildPlayer:
     async def _wait_lavalink_track_finish(self) -> None:
         """Wait until the active Lavalink track finishes or the watchdog detects an idle end."""
         stopped_ticks = 0
+        disconnected_ticks = 0
         while not self.play_next_event.is_set() and not self.bot.is_closed():
             try:
                 await asyncio.wait_for(self.play_next_event.wait(), timeout=5.0)
                 break
             except (asyncio.TimeoutError, TimeoutError):
-                if not self.vc_is_connected():
+                if self.voice_client is None:
                     break
+                if not self.vc_is_connected():
+                    disconnected_ticks += 1
+                    if disconnected_ticks >= 3:
+                        break
+                    continue
+                disconnected_ticks = 0
                 if not self.vc_is_playing() and not self.vc_is_paused() and not self.is_restarting_stream:
                     stopped_ticks += 1
                     if stopped_ticks >= 2:
@@ -2571,6 +2674,7 @@ class GuildPlayer:
                     hist_ids = [str(h.get("id")) for h in self.history if h.get("id")]
                     rec = await self.resolver.get_autoplay_recommendation(seed_info, hist_ids)
                     if rec:
+                        self._consecutive_autoplay_empty = 0
                         rec["requester_id"] = self.bot.user.id
                         ap_names = {
                             "zh_TW": "自動推薦續播",
@@ -2583,7 +2687,9 @@ class GuildPlayer:
                             if not self.queue and self.autoplay and self.loop_mode == "off" and not getattr(self, "_autoplay_paused", False):
                                 self.queue.append(rec)
                     else:
-                        self._autoplay_paused = True
+                        self._consecutive_autoplay_empty = getattr(self, "_consecutive_autoplay_empty", 0) + 1
+                        if self._consecutive_autoplay_empty >= 3:
+                            self._autoplay_paused = True
 
                 next_item = None
                 async with self.lock:
@@ -2738,12 +2844,9 @@ class GuildPlayer:
                     self.track_start_time = time.time() - start_off
                     self.pause_time = time.time() if start_paused else 0.0
                     self._active_playable_id = getattr(playable, "identifier", None)
-                    if getattr(self, "_track_stuck_pending_stop", False):
-                        self._track_stuck_pending_stop = False
-                        await self._safe_vc_stop(self.voice_client)
-                    play_filters = None
-                    if self.current_eq != "flat" or getattr(self, "current_filter", "off") != "off":
-                        play_filters = self._build_lavalink_filters(getattr(self.voice_client, "filters", None))
+                    self._track_stuck_pending_stop = False
+                    self.play_next_event.clear()
+                    play_filters = self._build_lavalink_filters()
                     try:
                         await self.voice_client.play(
                             playable,
@@ -2878,6 +2981,45 @@ class GuildPlayer:
                             async with self.lock:
                                 self.queue.insert(0, retry_item)
                             continue
+                    elif not getattr(self, "_track_ended_with_error", False) and (
+                        getattr(playable, "source", "") == "http" or getattr(self, "_current_used_bridge", False)
+                    ):
+                        curr_snap = self.current or {}
+                        exp_dur = _sanitize_duration_sec(curr_snap.get("duration"))
+                        elapsed_pos = self.get_elapsed_seconds()
+                        wall_elapsed = max(0.0, (self.pause_time if self.pause_time > 0.0 else time.time()) - self.track_start_time)
+                        best_elapsed = max(elapsed_pos, int(wall_elapsed)) if elapsed_pos == 0 else elapsed_pos
+                        if (
+                            not self.is_manual_interruption
+                            and not self.is_restarting_stream
+                            and not curr_snap.get("is_live", False)
+                            and exp_dur > 20
+                            and 3 <= best_elapsed < (exp_dur - 8)
+                            and next_item.get("_http_retry_count", 0) < 2
+                        ):
+                            fb_url = curr_snap.get("webpage_url") or next_item.get("webpage_url") or next_item.get("search_query") or ""
+                            if fb_url:
+                                retry_num = next_item.get("_http_retry_count", 0) + 1
+                                retry_item = dict(next_item)
+                                if self.current:
+                                    retry_item["id"] = self.current.get("id") or retry_item.get("id")
+                                    retry_item["title"] = self.current.get("title") or retry_item.get("title")
+                                    retry_item["uploader"] = self.current.get("uploader") or retry_item.get("uploader")
+                                    retry_item["duration"] = self.current.get("duration") or retry_item.get("duration")
+                                    retry_item["thumbnail"] = self.current.get("thumbnail") or retry_item.get("thumbnail")
+                                    retry_item["webpage_url"] = fb_url
+                                if "youtube.com" in fb_url or "youtu.be" in fb_url:
+                                    retry_item["search_query"] = fb_url
+                                    retry_item["_lavalink_http_fallback"] = True
+                                retry_item["_force_refresh_http"] = True
+                                retry_item["_prefer_bridge"] = True
+                                retry_item["_http_retry_count"] = retry_num
+                                retry_item["_is_resumed_segment"] = True
+                                retry_item["start_offset"] = best_elapsed
+                                async with self.lock:
+                                    self.queue.insert(0, retry_item)
+                                await asyncio.sleep(0.5)
+                                continue
                     elif not getattr(self, "_track_ended_with_error", False) and getattr(playable, "source", "") == "youtube":
                         self.bot._lavalink_yt_direct_fail_count = 0
                     continue
@@ -2971,7 +3113,7 @@ class GuildPlayer:
 
                     self.track_start_time = time.time() - start_off
                     self.pause_time = 0.0
-                    self._current_used_bridge = True
+                    self._current_used_bridge = False
                     self.stream_token += 1
                     curr_token = self.stream_token
                     try:
@@ -3042,8 +3184,8 @@ class GuildPlayer:
                         self.queue.insert(0, next_item)
                     await asyncio.sleep(1.0)
 
-            except Exception as e:
-                print(f"Audio playback error: {e}")
+            except Exception:
+                logging.getLogger("discord.player").exception("Audio playback error in guild %s", self.guild_id)
                 await asyncio.sleep(2)
 
     async def _preload_upcoming_track(self, next_track: Dict[str, Any]):

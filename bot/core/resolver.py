@@ -2820,6 +2820,7 @@ class UniversalResolver:
             clean_target = f"https://www.youtube.com/watch?v={vid_id}"
 
         cache_key = f"direct_yt:{clean_target}"
+        flight_key = f"{cache_key}:alt={int(prefer_alt_client)}:pot={int(force_pot_client)}"
         now = time.time()
         async with self._cache_lock:
             if force_refresh:
@@ -2832,11 +2833,11 @@ class UniversalResolver:
 
         is_owner = False
         async with self._flight_lock:
-            if cache_key in self._in_flight_streams:
-                fut = self._in_flight_streams[cache_key]
+            if not force_refresh and flight_key in self._in_flight_streams:
+                fut = self._in_flight_streams[flight_key]
             else:
                 fut = asyncio.get_running_loop().create_future()
-                self._in_flight_streams[cache_key] = fut
+                self._in_flight_streams[flight_key] = fut
                 is_owner = True
 
         if not is_owner:
@@ -3015,10 +3016,14 @@ class UniversalResolver:
                     async with self._extract_semaphore:
                         cand, err_msg = await asyncio.wait_for(
                             loop.run_in_executor(self.executor, lambda s=strat: _extract_strategy(s)),
-                            timeout=rem,
+                            timeout=min(rem, 8.0),
                         )
                 except asyncio.TimeoutError:
-                    break
+                    if strat_pool_key == "fast":
+                        fast_failed = True
+                    if not used_cookie:
+                        cookieless_failed = True
+                    continue
                 if err_msg and any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"]):
                     if used_cookie:
                         self._cookie_rate_limited_until = time.time() + 1800
@@ -3075,7 +3080,8 @@ class UniversalResolver:
             if not fut.done():
                 fut.set_result(None)
             async with self._flight_lock:
-                self._in_flight_streams.pop(cache_key, None)
+                if self._in_flight_streams.get(flight_key) is fut:
+                    self._in_flight_streams.pop(flight_key, None)
 
     async def get_live_stream(self, target: str, expected_duration: int = 0) -> Optional[Dict[str, Any]]:
         clean_target = self._normalize_stream_cache_key(target)
@@ -3505,7 +3511,8 @@ class UniversalResolver:
             if not fut.done():
                 fut.set_result(None)
             async with self._flight_lock:
-                self._in_flight_streams.pop(cache_key, None)
+                if self._in_flight_streams.get(flight_key) is fut:
+                    self._in_flight_streams.pop(flight_key, None)
 
     def _clean_title_for_fallback(self, title: str) -> str:
         return self._clean_title_for_comparison(title)
@@ -3747,10 +3754,11 @@ class UniversalResolver:
         search_query = f"ytsearch5:{clean_seed} official audio"
         opts = copy.deepcopy(self.ydl_opts_meta)
         opts["playlistend"] = 5
-        self._attach_cookie_opts(opts)
 
         def _extract_search(q_target):
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            run_opts = copy.deepcopy(opts)
+            self._attach_cookie_opts(run_opts)
+            with yt_dlp.YoutubeDL(run_opts) as ydl:
                 return ydl.extract_info(q_target, download=False)
 
         try:

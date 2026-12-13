@@ -13,7 +13,18 @@ class VoiceReaper:
         self._is_247_predicate = is_247_predicate
 
     def is_channel_empty(self, voice_channel: discord.VoiceChannel) -> bool:
-        human_members = [m for m in voice_channel.members if not m.bot]
+        voice_states = getattr(voice_channel, "voice_states", None)
+        if isinstance(voice_states, dict) and voice_states:
+            guild = getattr(voice_channel, "guild", None)
+            bot_id = getattr(getattr(guild, "me", None), "id", None)
+            for uid in voice_states:
+                if bot_id is not None and uid == bot_id:
+                    continue
+                member = guild.get_member(uid) if guild is not None and hasattr(guild, "get_member") else None
+                if member is None or not getattr(member, "bot", False):
+                    return False
+            return True
+        human_members = [m for m in getattr(voice_channel, "members", ()) if not getattr(m, "bot", False)]
         return len(human_members) == 0
 
     def cancel_timer(self, guild_id: int):

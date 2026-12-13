@@ -47,13 +47,10 @@ if wavelink is not None:
                     voice_dict["token"] = vs.token
                 if getattr(vs, "endpoint", None):
                     voice_dict["endpoint"] = vs.endpoint
-            if voice_dict or ch_id:
-                new_vs: Dict[str, Any] = {}
-                if voice_dict:
-                    new_vs["voice"] = voice_dict
-                if ch_id:
-                    new_vs["channel_id"] = ch_id
-                player._voice_state = new_vs
+            new_vs: Dict[str, Any] = {"voice": voice_dict}
+            if ch_id:
+                new_vs["channel_id"] = ch_id
+            player._voice_state = new_vs
 
             guild_id = getattr(guild, "id", None)
             if guild_id is not None:
