@@ -1804,6 +1804,50 @@ class UniversalResolver:
         soup = await self._parse_html(html)
         results = []
 
+        ssd_artist_by_id: Dict[str, str] = {}
+        ssd_artist_by_title: Dict[str, str] = {}
+        server_script = soup.find("script", id="serialized-server-data")
+        parsed_server_data = None
+        if server_script:
+            raw_server = server_script.string or server_script.get_text() or ""
+            if raw_server.strip():
+                try:
+                    parsed_server_data = json.loads(raw_server.strip())
+                    walk_stack = [parsed_server_data]
+                    while walk_stack:
+                        cur = walk_stack.pop()
+                        if isinstance(cur, dict):
+                            art_cand = str(cur.get("artistName") or "").strip()
+                            if not art_cand:
+                                sub_links = cur.get("subtitleLinks")
+                                if isinstance(sub_links, list) and sub_links and isinstance(sub_links[0], dict):
+                                    art_cand = str(sub_links[0].get("title") or "").strip()
+                            ttl_cand = str(cur.get("title") or cur.get("name") or "").strip()
+                            raw_id = str(cur.get("id") or "").strip()
+                            if art_cand and ttl_cand and "header" not in raw_id.lower():
+                                m_tid = re.search(r"(?:^|-\s*)(\d{5,})$", raw_id)
+                                if m_tid:
+                                    ssd_artist_by_id.setdefault(m_tid.group(1), art_cand)
+                                cd = cur.get("contentDescriptor")
+                                if isinstance(cd, dict):
+                                    idents = cd.get("identifiers")
+                                    if isinstance(idents, dict):
+                                        adam_id = str(idents.get("storeAdamID") or "").strip()
+                                        if adam_id.isdigit():
+                                            ssd_artist_by_id.setdefault(adam_id, art_cand)
+                                dur_val = cur.get("duration")
+                                if raw_id.startswith("track-lockup") or (isinstance(dur_val, (int, float)) and dur_val > 0):
+                                    ssd_artist_by_title.setdefault(ttl_cand.lower(), art_cand)
+                            for v in cur.values():
+                                if isinstance(v, (dict, list)):
+                                    walk_stack.append(v)
+                        elif isinstance(cur, list):
+                            for v in cur:
+                                if isinstance(v, (dict, list)):
+                                    walk_stack.append(v)
+                except Exception:
+                    parsed_server_data = None
+
         for s in soup.find_all("script", type=re.compile(r"application/ld\+json", re.I)):
             raw_text = s.string or s.get_text() or ""
             if not raw_text.strip():
@@ -1865,6 +1909,15 @@ class UniversalResolver:
                                 tr_art = (tr_art_node.get("name") or "").strip()
 
                             tr_dur = self._parse_iso8601_duration(tr.get("duration", ""))
+                            if not tr_art:
+                                tr_id = str(tr.get("id") or "").strip()
+                                if not tr_id.isdigit():
+                                    m_u = re.search(r"/(\d+)(?:\?|$)", tr_url)
+                                    tr_id = m_u.group(1) if m_u else ""
+                                if tr_id:
+                                    tr_art = ssd_artist_by_id.get(tr_id, "")
+                                if not tr_art and tr_name:
+                                    tr_art = ssd_artist_by_title.get(tr_name.lower(), "")
                             final_art = tr_art or album_artist
                             disp = f"{final_art} - {tr_name}" if final_art else tr_name
                             q = f"{final_art} {tr_name}".strip() if final_art else tr_name
@@ -1915,69 +1968,66 @@ class UniversalResolver:
             except Exception:
                 pass
 
-        server_script = soup.find("script", id="serialized-server-data")
-        if server_script:
-            raw_server = server_script.string or server_script.get_text() or ""
-            if raw_server.strip():
-                try:
-                    s_data = json.loads(raw_server.strip())
-                    if isinstance(s_data, list):
-                        first_entry = s_data[0] if s_data and isinstance(s_data[0], dict) else {}
-                    elif isinstance(s_data, dict):
-                        data_list = s_data.get("data")
-                        first_entry = data_list[0] if isinstance(data_list, list) and data_list and isinstance(data_list[0], dict) else {}
-                    else:
-                        first_entry = {}
-                    sections = (first_entry.get("data") or {}).get("sections", [])
+        if parsed_server_data is not None:
+            try:
+                s_data = parsed_server_data
+                if isinstance(s_data, list):
+                    first_entry = s_data[0] if s_data and isinstance(s_data[0], dict) else {}
+                elif isinstance(s_data, dict):
+                    data_list = s_data.get("data")
+                    first_entry = data_list[0] if isinstance(data_list, list) and data_list and isinstance(data_list[0], dict) else {}
+                else:
+                    first_entry = {}
+                sections = (first_entry.get("data") or {}).get("sections", [])
 
-                    artist_name = ""
-                    for sec in sections:
-                        if not isinstance(sec, dict):
-                            continue
-                        if sec.get("kind") == "artistDetailHeader" or sec.get("itemKind") == "artistDetailHeader":
-                            for it in (sec.get("items") or []):
-                                if not isinstance(it, dict):
-                                    continue
-                                artist_name = (it.get("title") or it.get("name") or "").strip()
-                                if artist_name:
-                                    break
-                        if artist_name:
-                            break
-
-                    artist_tracks = []
-                    for sec in sections:
-                        if not isinstance(sec, dict):
-                            continue
+                artist_name = ""
+                for sec in sections:
+                    if not isinstance(sec, dict):
+                        continue
+                    if sec.get("kind") == "artistDetailHeader" or sec.get("itemKind") == "artistDetailHeader":
                         for it in (sec.get("items") or []):
                             if not isinstance(it, dict):
                                 continue
-                            for tr in (it.get("tracks") or []):
-                                if not isinstance(tr, dict):
-                                    continue
-                                t_title = (tr.get("title") or "").strip()
-                                t_id = str(tr.get("id", ""))
-                                if not t_title:
-                                    continue
+                            artist_name = (it.get("title") or it.get("name") or "").strip()
+                            if artist_name:
+                                break
+                    if artist_name:
+                        break
 
-                                t_artist = artist_name
-                                sub_links = tr.get("subtitleLinks", [])
-                                if not t_artist and sub_links:
-                                    t_artist = sub_links[0].get("title", "")
+                artist_tracks = []
+                for sec in sections:
+                    if not isinstance(sec, dict):
+                        continue
+                    for it in (sec.get("items") or []):
+                        if not isinstance(it, dict):
+                            continue
+                        for tr in (it.get("tracks") or []):
+                            if not isinstance(tr, dict):
+                                continue
+                            t_title = (tr.get("title") or "").strip()
+                            t_id = str(tr.get("id", ""))
+                            if not t_title:
+                                continue
 
-                                disp = f"{t_artist} - {t_title}" if t_artist else t_title
-                                q = f"{t_artist} {t_title}".strip() if t_artist else t_title
-                                item_obj = {"title": disp, "search_query": q, "webpage_url": url, "track_name": t_title, "artist_name": t_artist}
+                            t_artist = artist_name
+                            sub_links = tr.get("subtitleLinks", [])
+                            if not t_artist and sub_links:
+                                t_artist = sub_links[0].get("title", "")
 
-                                if target_id and target_id == t_id:
-                                    return [item_obj]
+                            disp = f"{t_artist} - {t_title}" if t_artist else t_title
+                            q = f"{t_artist} {t_title}".strip() if t_artist else t_title
+                            item_obj = {"title": disp, "search_query": q, "webpage_url": url, "track_name": t_title, "artist_name": t_artist}
 
-                                if not target_id and item_obj not in artist_tracks:
-                                    artist_tracks.append(item_obj)
+                            if target_id and target_id == t_id:
+                                return [item_obj]
 
-                    if artist_tracks:
-                        return artist_tracks[:100]
-                except Exception:
-                    pass
+                            if not target_id and item_obj not in artist_tracks:
+                                artist_tracks.append(item_obj)
+
+                if artist_tracks:
+                    return artist_tracks[:100]
+            except Exception:
+                pass
 
         if target_id:
             apple_title_meta = soup.find("meta", attrs={"name": "apple:title"})
