@@ -66,6 +66,11 @@ exit /b 0
 
 :DETECT_BOT2
 set "BOT2_ON=0"
+set "BOT2_UNIFIED=0"
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$v='0'; if (Test-Path '%ROOT_DIR%\.env') { foreach ($line in Get-Content '%ROOT_DIR%\.env') { if ($line -match '^\s*DISCORD_TOKEN_BOT2\s*=\s*([^#\r\n]+)') { $raw=$Matches[1].Trim().Trim([char]34,[char]39); if ($raw -and -not $raw.StartsWith('your_')) { $v='1' } } } }; Write-Output $v"`) do (
+    set "BOT2_UNIFIED=%%V"
+)
+if "!BOT2_UNIFIED!"=="1" set "BOT2_ON=1"
 if exist "%ROOT_DIR%\.env.bot2" set "BOT2_ON=1"
 exit /b 0
 
@@ -208,12 +213,25 @@ timeout /t !LL_WAIT! /nobreak >nul
 goto :LAVALINK_LOOP
 
 :RUN_BOT2
-set "BOT_ENV_FILE=%ROOT_DIR%\.env.bot2"
+call :DETECT_BOT2
+set "BOT_ENV_FILE="
+set "BOT_INSTANCE_ID=bot2"
+set "AUDIO_BRIDGE_PORT="
+set "POT_LAVALINK_PUSH_ENABLED="
+if "!BOT2_UNIFIED!"=="1" (
+    set "AUDIO_BRIDGE_PORT=8766"
+    set "POT_LAVALINK_PUSH_ENABLED=false"
+) else if exist "%ROOT_DIR%\.env.bot2" (
+    set "BOT_ENV_FILE=%ROOT_DIR%\.env.bot2"
+)
 set "BOT_LABEL=BaoGe Music Bot 2"
 goto :RUN_BOT_COMMON
 
 :RUN_BOT
 set "BOT_ENV_FILE="
+set "BOT_INSTANCE_ID="
+set "AUDIO_BRIDGE_PORT="
+set "POT_LAVALINK_PUSH_ENABLED="
 set "BOT_LABEL=BaoGe Music Bot"
 
 :RUN_BOT_COMMON
@@ -230,6 +248,7 @@ call :DETECT_POT
 call :DETECT_LAVALINK
 if not "!POT_ON!"=="1" goto :BOT_SKIP_POT
 if not "!BOT_ENV_FILE!"=="" goto :BOT_SKIP_POT
+if /i "!BOT_INSTANCE_ID!"=="bot2" goto :BOT_SKIP_POT
 echo [1/3] Waiting for PoToken Provider...
 powershell -NoProfile -Command "$url='http://127.0.0.1:4416'; if (Test-Path '.env') { foreach ($line in Get-Content '.env') { if ($line -match '^\s*POT_PROVIDER_URL\s*=\s*([^#\r\n]+)') { $url=$Matches[1].Trim().Trim([char]34,[char]39) } } }; if ($url -match '://bgutil-provider:') { $url=$url -replace '://bgutil-provider:', '://127.0.0.1:' }; $pingUrl=($url.TrimEnd('/') + '/ping'); $deadline=(Get-Date).AddSeconds(12); while ((Get-Date) -lt $deadline) { try { $r=Invoke-WebRequest -Uri $pingUrl -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { Write-Host 'PoToken Provider ready.'; exit 0 } } catch {}; Start-Sleep -Seconds 1 }; Write-Host 'PoToken Provider not ready yet, continuing anyway...'; exit 0"
 goto :BOT_WAIT_LAVALINK

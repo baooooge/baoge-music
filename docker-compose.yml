@@ -50,7 +50,7 @@ services:
       - ./uploads:/app/uploads
       - ./bot:/app/bot
     env_file:
-      - .env.bot2
+      - .env
     environment:
       - TZ=Asia/Taipei
       - PYTHONUNBUFFERED=1

@@ -43,9 +43,25 @@ def _load_dotenv_early():
             break
 
 
+def _apply_instance_env_overrides() -> str:
+    inst_id = re.sub(r"[^a-zA-Z0-9_-]", "", os.getenv("BOT_INSTANCE_ID", "main").strip()) or "main"
+    if inst_id.lower() in ("main", "default", "primary"):
+        return inst_id
+    inst_key = inst_id.upper()
+    if not os.getenv("BOT_ENV_FILE", "").strip():
+        inst_token = os.getenv(f"DISCORD_TOKEN_{inst_key}", "").strip().strip("'\"")
+        if inst_token:
+            os.environ["DISCORD_TOKEN"] = inst_token
+    for base_var in ("AUDIO_BRIDGE_PORT", "BOT_REQUIRES_PREMIUM", "POT_LAVALINK_PUSH_ENABLED"):
+        inst_val = os.getenv(f"{base_var}_{inst_key}", "").strip().strip("'\"")
+        if inst_val:
+            os.environ[base_var] = inst_val
+    return inst_id
+
+
 _load_dotenv_early()
 
-BOT_INSTANCE_ID = re.sub(r"[^a-zA-Z0-9_-]", "", os.getenv("BOT_INSTANCE_ID", "main").strip()) or "main"
+BOT_INSTANCE_ID = _apply_instance_env_overrides()
 _INST_SUFFIX = "" if BOT_INSTANCE_ID.lower() in ("main", "default", "primary") else f"_{BOT_INSTANCE_ID.lower()}"
 
 import discord
@@ -3301,6 +3317,7 @@ if SUPPORT_GUILD_ID:
 if __name__ == "__main__":
     if not os.getenv("DISCORD_TOKEN"):
         _load_dotenv_early()
+    _apply_instance_env_overrides()
 
     token = os.getenv("DISCORD_TOKEN")
     if not token:
