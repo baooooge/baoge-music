@@ -1066,6 +1066,7 @@ class GuildPlayer:
         self._last_track_failed: bool = False
         self._track_ended_with_error: bool = False
         self._active_playable_id: Optional[str] = None
+        self._stop_in_flight_token: int = -1
         self._pending_seek_pos: Optional[int] = None
         self._pending_seek_at: float = 0.0
         self._disconnected_since: float = 0.0
@@ -1424,7 +1425,33 @@ class GuildPlayer:
             await vc.stop()
         except Exception:
             if expected_token is None or expected_token == self.stream_token:
+                if self.voice_client is vc and hasattr(vc, "_current"):
+                    try:
+                        vc._current = None
+                    except Exception:
+                        pass
+                self.stop_ticker()
                 self.play_next_event.set()
+            return
+        if expected_token is not None:
+            try:
+                await asyncio.wait_for(self.play_next_event.wait(), timeout=0.35)
+            except (asyncio.TimeoutError, TimeoutError):
+                if expected_token == self.stream_token and not self.play_next_event.is_set():
+                    logging.getLogger("discord.player").warning(
+                        "Lavalink stop() succeeded but TrackEndEvent did not arrive within 0.35s in guild %s; forcing advance",
+                        self.guild_id,
+                    )
+                    if self.voice_client is vc and hasattr(vc, "_current"):
+                        try:
+                            vc._current = None
+                        except Exception:
+                            pass
+                    self.stop_ticker()
+                    self.play_next_event.set()
+                    wl_mgr = getattr(self.bot, "wavelink_manager", None)
+                    if wl_mgr is not None and hasattr(wl_mgr, "ensure_ws_alive"):
+                        asyncio.create_task(wl_mgr.ensure_ws_alive(getattr(vc, "node", None)))
 
     @staticmethod
     async def _safe_vc_pause_call(vc, paused: bool):
@@ -1510,7 +1537,9 @@ class GuildPlayer:
         if vc and (self.vc_is_playing(vc) or self.vc_is_paused(vc)):
             if self.is_lavalink_vc(vc):
                 tok = self.stream_token
-                asyncio.create_task(self._safe_vc_stop(vc, expected_token=tok))
+                if getattr(self, "_stop_in_flight_token", -1) != tok:
+                    self._stop_in_flight_token = tok
+                    asyncio.create_task(self._safe_vc_stop(vc, expected_token=tok))
             else:
                 try:
                     vc.stop()
@@ -2591,6 +2620,38 @@ class GuildPlayer:
                         break
                     continue
                 disconnected_ticks = 0
+                vc = self.voice_client
+                if self.is_lavalink_vc(vc) and not self.is_restarting_stream:
+                    curr_snap = self.current or {}
+                    exp_dur = _sanitize_duration_sec(curr_snap.get("duration"))
+                    overtime = (
+                        not self.vc_is_paused()
+                        and exp_dur > 0
+                        and not curr_snap.get("is_live", False)
+                        and (time.time() - self.track_start_time) > (exp_dur + 15.0)
+                    )
+                    if self.is_manual_interruption or overtime:
+                        node = getattr(vc, "node", None)
+                        if node is not None and hasattr(node, "fetch_player_info"):
+                            try:
+                                info = await asyncio.wait_for(node.fetch_player_info(self.guild_id), timeout=2.5)
+                            except Exception:
+                                info = "ERR"
+                            if info != "ERR" and (info is None or getattr(info, "track", None) is None):
+                                logging.getLogger("discord.player").warning(
+                                    "Lavalink watchdog verified no active track on server in guild %s; forcing advance",
+                                    self.guild_id,
+                                )
+                                if hasattr(vc, "_current"):
+                                    try:
+                                        vc._current = None
+                                    except Exception:
+                                        pass
+                                self.stop_ticker()
+                                wl_mgr = getattr(self.bot, "wavelink_manager", None)
+                                if wl_mgr is not None and hasattr(wl_mgr, "ensure_ws_alive"):
+                                    asyncio.create_task(wl_mgr.ensure_ws_alive(node))
+                                break
                 if not self.vc_is_playing() and not self.vc_is_paused() and not self.is_restarting_stream:
                     stopped_ticks += 1
                     if stopped_ticks >= 2:

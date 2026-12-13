@@ -1742,6 +1742,51 @@ class UniversalResolver:
         unquoted_url = urllib.parse.unquote(url)
         target_id_m = re.search(r"[?&]i=(\d+)", unquoted_url)
         target_id = target_id_m.group(1) if target_id_m else None
+        country_m = re.search(r"music\.apple\.com/([a-z]{2})/", unquoted_url, re.I)
+        country = country_m.group(1).lower() if country_m else "us"
+        album_m = re.search(r"/album/(?:[^/]+/)?(\d+)", unquoted_url)
+        album_id = album_m.group(1) if album_m else None
+        song_m = re.search(r"/song/(?:[^/]+/)?(\d+)", unquoted_url)
+        song_id = song_m.group(1) if song_m else None
+
+        lookup_single_id = target_id or song_id
+        if lookup_single_id or album_id:
+            try:
+                if lookup_single_id:
+                    api_url = f"https://itunes.apple.com/lookup?id={lookup_single_id}&country={country}"
+                else:
+                    api_url = f"https://itunes.apple.com/lookup?id={album_id}&entity=song&country={country}"
+                api_status, api_raw, _ = await self._safe_get_raw(api_url, timeout=6.0)
+                if api_status == 200 and api_raw:
+                    api_data = json.loads(api_raw.decode("utf-8", errors="ignore"))
+                    api_results = []
+                    for item in (api_data.get("results") or []):
+                        if not isinstance(item, dict) or item.get("wrapperType") != "track":
+                            continue
+                        t_name = str(item.get("trackName") or "").strip()
+                        if not t_name:
+                            continue
+                        art_name = str(item.get("artistName") or "").strip()
+                        dur_ms = int(item.get("trackTimeMillis") or 0)
+                        dur_s = dur_ms // 1000 if dur_ms > 0 else 0
+                        disp = f"{art_name} - {t_name}" if art_name else t_name
+                        q = f"{art_name} {t_name}".strip() if art_name else t_name
+                        api_results.append({
+                            "title": disp,
+                            "search_query": q,
+                            "webpage_url": str(item.get("trackViewUrl") or url),
+                            "expected_duration": dur_s,
+                            "track_name": t_name,
+                            "artist_name": art_name,
+                        })
+                        if lookup_single_id:
+                            return api_results
+                        if len(api_results) >= 100:
+                            break
+                    if api_results:
+                        return api_results
+            except Exception:
+                pass
 
         try:
             status, raw_html, _ = await self._safe_get_raw(url, timeout=8.0)

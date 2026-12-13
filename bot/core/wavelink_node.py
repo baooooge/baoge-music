@@ -212,6 +212,103 @@ class WavelinkManager:
             self.resumed_nodes.add(node_id)
         else:
             self.resumed_nodes.discard(node_id)
+        node = self.nodes.get(node_id)
+        cfg = next((c for c in self.node_configs if c["id"] == node_id), None)
+        if cfg is not None and node is not None:
+            self._attach_ws_watchdog(cfg, node)
+
+    @staticmethod
+    def is_ws_alive(node: Optional[wavelink.Node]) -> bool:
+        if node is None:
+            return False
+        ws = getattr(node, "_websocket", None)
+        if ws is None:
+            return False
+        sock = getattr(ws, "socket", None)
+        if sock is None or getattr(sock, "closed", True):
+            return False
+        ka = getattr(ws, "keep_alive_task", None)
+        return ka is not None and not ka.done()
+
+    def _attach_ws_watchdog(self, cfg: Dict[str, Any], node: Optional[wavelink.Node]) -> None:
+        if node is None:
+            return
+        ws = getattr(node, "_websocket", None)
+        ka = getattr(ws, "keep_alive_task", None) if ws is not None else None
+        if ka is None or getattr(ka, "_baoge_watched", False):
+            return
+        ka._baoge_watched = True
+
+        def _on_ka_done(task: asyncio.Task) -> None:
+            if task.cancelled() or self.bot.is_closed() or getattr(self.bot, "_hot_restart_requested", False):
+                return
+            try:
+                exc = task.exception()
+            except BaseException:
+                exc = None
+            if exc is not None:
+                logger.error("Lavalink WebSocket keep_alive crashed on [%s]: %s", cfg["id"], exc, exc_info=exc)
+            else:
+                logger.warning("Lavalink WebSocket keep_alive exited unexpectedly on [%s]", cfg["id"])
+            try:
+                asyncio.create_task(self._recover_dead_ws(cfg, node))
+            except Exception:
+                pass
+
+        ka.add_done_callback(_on_ka_done)
+
+    async def _recover_dead_ws(self, cfg: Dict[str, Any], node: wavelink.Node) -> None:
+        if wavelink is None or self.bot.is_closed() or getattr(self.bot, "_hot_restart_requested", False):
+            return
+        nid = cfg["id"]
+        saved_sid = getattr(node, "session_id", None)
+        need_full_reconnect = False
+        async with self._connect_lock:
+            if self.nodes.get(nid) is not node:
+                return
+            if self.is_ws_alive(node):
+                self._attach_ws_watchdog(cfg, node)
+                return
+            ws = getattr(node, "_websocket", None)
+            if ws is not None:
+                sock = getattr(ws, "socket", None)
+                if sock is not None and not getattr(sock, "closed", True):
+                    try:
+                        await sock.close()
+                    except Exception:
+                        pass
+                try:
+                    await asyncio.wait_for(ws.connect(), timeout=10.0)
+                    self._attach_ws_watchdog(cfg, node)
+                    if self.is_ws_alive(node):
+                        logger.info("Recovered dead Lavalink WebSocket on [%s] via ws.connect()", nid)
+                        return
+                except Exception as e:
+                    logger.warning("Lavalink ws.connect() recovery failed on [%s]: %s; reconnecting node", nid, e)
+            await self._close_single_node(node)
+            if self.nodes.get(nid) is node:
+                self.nodes.pop(nid, None)
+            need_full_reconnect = True
+
+        if need_full_reconnect:
+            await self._connect_single_node(cfg, saved_session_id=saved_sid)
+            self._sync_primary_pointer()
+
+    async def ensure_ws_alive(self, node: Optional[wavelink.Node]) -> None:
+        if node is None or wavelink is None or self.is_ws_alive(node):
+            return
+        nid = getattr(node, "identifier", None)
+        cfg = next((c for c in self.node_configs if c["id"] == nid), None)
+        if cfg is None:
+            for c_id, n in list(self.nodes.items()):
+                if n is node:
+                    cfg = next((c for c in self.node_configs if c["id"] == c_id), None)
+                    break
+        if cfg is None:
+            uri = self._normalize_uri(getattr(node, "uri", self.node_uri))
+            pw = str(getattr(node, "password", self.node_password))
+            cfg = {"id": str(nid or "primary"), "uri": uri, "password": pw, "uris": self._expand_candidate_uris(uri)}
+        await self._recover_dead_ws(cfg, node)
 
     @staticmethod
     def _normalize_uri(uri: str) -> str:
@@ -439,7 +536,8 @@ class WavelinkManager:
             nid = cfg["id"]
             existing = self.nodes.get(nid)
             existing_status = getattr(existing, "status", None) if existing is not None else None
-            if existing is not None and existing_status is wavelink.NodeStatus.CONNECTED:
+            if existing is not None and existing_status is wavelink.NodeStatus.CONNECTED and self.is_ws_alive(existing):
+                self._attach_ws_watchdog(cfg, existing)
                 return existing
             if existing is not None and existing_status is wavelink.NodeStatus.CONNECTING:
                 return None
@@ -448,9 +546,10 @@ class WavelinkManager:
             if nid in pool_nodes:
                 pool_node = pool_nodes[nid]
                 pool_status = getattr(pool_node, "status", None)
-                if pool_status is wavelink.NodeStatus.CONNECTED:
+                if pool_status is wavelink.NodeStatus.CONNECTED and self.is_ws_alive(pool_node):
                     self.nodes[nid] = pool_node
                     self.node_passwords[nid] = cfg["password"]
+                    self._attach_ws_watchdog(cfg, pool_node)
                     return pool_node
                 if pool_status is wavelink.NodeStatus.CONNECTING:
                     return None
@@ -473,6 +572,7 @@ class WavelinkManager:
                         self.node_passwords[nid] = cfg["password"]
                         if sid and bool(getattr(node, "_session_id", None) == sid):
                             self.resumed_nodes.add(nid)
+                        self._attach_ws_watchdog(cfg, node)
                         logger.info(
                             "Successfully connected to Lavalink node [%s]: %s (resumed_attempt=%s)",
                             nid,
@@ -548,6 +648,9 @@ class WavelinkManager:
                             node = await self._connect_single_node(cfg)
                             if node is not None:
                                 newly_connected = True
+                        elif cur_status is wavelink.NodeStatus.CONNECTED and not self.is_ws_alive(cur):
+                            logger.warning("Lavalink node [%s] has dead WebSocket keep_alive; recovering", nid)
+                            await self._recover_dead_ws(cfg, cur)
                     self._sync_primary_pointer()
                     if newly_connected and self.is_connected() and on_connected is not None:
                         try:
