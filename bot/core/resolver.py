@@ -1104,6 +1104,26 @@ class UniversalResolver:
         m_song = re.search(r"/song/([a-zA-Z0-9_\-]+)", clean_url)
         results = []
 
+        def _build_kkbox_entry(item: Dict[str, Any], default_artist: str = "") -> Optional[Dict[str, Any]]:
+            name = (item.get("name") or "").strip()
+            if not name:
+                return None
+            artist = (((item.get("album") or {}).get("artist") or {}).get("name") or "").strip() or default_artist
+            exp_dur = _safe_to_duration_sec(item.get("duration"), is_ms=True)
+            isrc = str(item.get("isrc") or "").strip()
+            q = f"{name} {artist}".strip() if artist else name
+            entry: Dict[str, Any] = {
+                "title": q,
+                "search_query": q,
+                "webpage_url": clean_url,
+                "expected_duration": exp_dur,
+                "track_name": name,
+                "artist_name": artist,
+            }
+            if isrc:
+                entry["isrc"] = isrc
+            return entry
+
         try:
             session = await self.get_session()
             if m_pl:
@@ -1119,44 +1139,34 @@ class UniversalResolver:
                             for item in (payload.get("data") or []):
                                 if not isinstance(item, dict):
                                     continue
-                                name = (item.get("name") or "").strip()
-                                artist = ((item.get("album") or {}).get("artist") or {}).get("name") or ""
-                                exp_dur = _safe_to_duration_sec(item.get("duration"), is_ms=True)
-                                q = f"{name} {artist}".strip() if artist else name
-                                if q:
-                                    results.append({
-                                        "title": q,
-                                        "search_query": q,
-                                        "webpage_url": clean_url,
-                                        "expected_duration": exp_dur,
-                                        "track_name": name,
-                                        "artist_name": artist
-                                    })
+                                entry = _build_kkbox_entry(item)
+                                if entry:
+                                    results.append(entry)
                             if results:
                                 return results
             elif m_album:
                 a_id = m_album.group(1)
-                api_url = f"https://api.kkbox.com/v1.1/albums/{a_id}/tracks?territory=TW&limit=100"
-                async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    if resp.status == 200:
-                        payload = await resp.json()
-                        for item in (payload.get("data") or []):
-                            if not isinstance(item, dict):
-                                continue
-                            name = (item.get("name") or "").strip()
-                            artist = ((item.get("album") or {}).get("artist") or {}).get("name") or ""
-                            exp_dur = _safe_to_duration_sec(item.get("duration"), is_ms=True)
-                            q = f"{name} {artist}".strip() if artist else name
-                            if q:
-                                results.append({
-                                    "title": q,
-                                    "search_query": q,
-                                    "webpage_url": clean_url,
-                                    "expected_duration": exp_dur,
-                                    "track_name": name,
-                                    "artist_name": artist
-                                })
-                        return results
+
+                async def _fetch_kkbox_json(u: str) -> Optional[Dict[str, Any]]:
+                    async with session.get(u, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                        return await r.json() if r.status == 200 else None
+
+                alb_meta, tracks_payload = await asyncio.gather(
+                    _fetch_kkbox_json(f"https://api.kkbox.com/v1.1/albums/{a_id}?territory=TW"),
+                    _fetch_kkbox_json(f"https://api.kkbox.com/v1.1/albums/{a_id}/tracks?territory=TW&limit=100"),
+                    return_exceptions=True,
+                )
+                album_artist = ""
+                if isinstance(alb_meta, dict):
+                    album_artist = ((alb_meta.get("artist") or {}).get("name") or "").strip()
+                if isinstance(tracks_payload, dict):
+                    for item in (tracks_payload.get("data") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        entry = _build_kkbox_entry(item, default_artist=album_artist)
+                        if entry:
+                            results.append(entry)
+                    return results
             elif m_song:
                 s_id = m_song.group(1)
                 api_url = f"https://api.kkbox.com/v1.1/tracks/{s_id}?territory=TW"
@@ -1164,19 +1174,9 @@ class UniversalResolver:
                     if resp.status == 200:
                         item = await resp.json()
                         if isinstance(item, dict):
-                            name = (item.get("name") or "").strip()
-                            artist = ((item.get("album") or {}).get("artist") or {}).get("name") or ""
-                            exp_dur = _safe_to_duration_sec(item.get("duration"), is_ms=True)
-                            q = f"{name} {artist}".strip() if artist else name
-                            if q:
-                                return [{
-                                    "title": q,
-                                    "search_query": q,
-                                    "webpage_url": clean_url,
-                                    "expected_duration": exp_dur,
-                                    "track_name": name,
-                                    "artist_name": artist
-                                }]
+                            entry = _build_kkbox_entry(item)
+                            if entry:
+                                return [entry]
         except Exception:
             pass
         return results
@@ -1304,6 +1304,19 @@ class UniversalResolver:
 
         soup = await self._parse_html(html)
 
+        def _extract_ld_artist(by_art: Any) -> str:
+            if isinstance(by_art, dict):
+                return (by_art.get("name") or "").strip()
+            if isinstance(by_art, list):
+                for el in by_art:
+                    if isinstance(el, dict) and (el.get("name") or "").strip():
+                        return (el.get("name") or "").strip()
+                    if isinstance(el, str) and el.strip():
+                        return el.strip()
+            elif isinstance(by_art, str):
+                return by_art.strip()
+            return ""
+
         for s in soup.find_all("script", type="application/ld+json"):
             if not s.string:
                 continue
@@ -1313,22 +1326,21 @@ class UniversalResolver:
                 for node in items:
                     if not isinstance(node, dict):
                         continue
-                    if node.get("@type") == "MusicPlaylist" and "track" in node:
+                    if node.get("@type") in ("MusicPlaylist", "MusicAlbum") and "track" in node:
+                        album_art = _extract_ld_artist(node.get("byArtist"))
                         raw_tr_list = node["track"]
                         tr_list = raw_tr_list if isinstance(raw_tr_list, list) else ([raw_tr_list] if isinstance(raw_tr_list, dict) else [])
                         for tr in tr_list:
                             if not isinstance(tr, dict):
                                 continue
                             t_name = (tr.get("name") or "").strip()
-                            by_art = tr.get("byArtist")
-                            art = (by_art.get("name") or "").strip() if isinstance(by_art, dict) else ""
+                            art = _extract_ld_artist(tr.get("byArtist")) or album_art
                             q = f"{t_name} {art}".strip() if art else t_name
                             if q and q not in [r["title"] for r in results]:
                                 results.append({"title": q, "search_query": q, "webpage_url": clean_url, "track_name": t_name, "artist_name": art})
                     elif node.get("@type") == "MusicRecording":
                         t_name = (node.get("name") or "").strip()
-                        by_art = node.get("byArtist")
-                        art = (by_art.get("name") or "").strip() if isinstance(by_art, dict) else ""
+                        art = _extract_ld_artist(node.get("byArtist"))
                         q = f"{t_name} {art}".strip() if art else t_name
                         if q and q not in [r["title"] for r in results]:
                             results.append({"title": q, "search_query": q, "webpage_url": clean_url, "track_name": t_name, "artist_name": art})
