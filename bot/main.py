@@ -1198,111 +1198,28 @@ class MusicBot(commands.Bot):
             if getattr(self, "_hot_restart_requested", False) or self.is_closed():
                 return
             for gid, gp in list(self.players.items()):
-                vc = gp.voice_client
-                if vc is None or not gp.is_lavalink_vc(vc):
-                    continue
-                vc_node = getattr(vc, "node", None)
-                node_connected = (
-                    vc_node is not None
-                    and getattr(vc_node, "status", None) is wavelink.NodeStatus.CONNECTED
-                )
-                if node_connected and gp.vc_is_connected(vc):
-                    continue
-                if not (gp.current or gp.queue or not getattr(gp, "auto_disconnect", True)):
-                    continue
-                guild = self.get_guild(gid)
-                v_channel = getattr(vc, "channel", None)
-                if v_channel is None and guild and guild.me and guild.me.voice:
-                    v_channel = guild.me.voice.channel
-                if v_channel is None:
-                    continue
-
-                elapsed = gp.get_elapsed_seconds() if (gp.current and not gp.current.get("is_live")) else 0
-                cur_item = gp.current_meta or gp.current
-                try:
-                    if hasattr(vc, "cleanup"):
-                        vc.cleanup()
-                except Exception:
-                    pass
-                gp.voice_client = None
-                if guild is not None:
-                    try:
-                        await guild.change_voice_state(channel=None)
-                        await asyncio.sleep(0.4)
-                    except Exception:
-                        pass
-                try:
-                    wl_cls = self.wavelink_manager.make_player_cls(target_node)
-                    new_vc = await asyncio.wait_for(
-                        v_channel.connect(cls=wl_cls, self_deaf=True, timeout=12.0, reconnect=True),
-                        timeout=14.0,
+                async with gp.connect_lock:
+                    vc = gp.voice_client
+                    if vc is None or not gp.is_lavalink_vc(vc):
+                        continue
+                    vc_node = getattr(vc, "node", None)
+                    node_connected = (
+                        vc_node is not None
+                        and getattr(vc_node, "status", None) is wavelink.NodeStatus.CONNECTED
                     )
-                    gp.voice_client = new_vc
-                except Exception as exc:
-                    logging.getLogger("discord.player").warning(
-                        "[Lavalink] Node reconnect recovery failed in guild %s: %s",
-                        gid,
-                        exc,
-                    )
-                    continue
+                    if node_connected and gp.vc_is_connected(vc):
+                        continue
+                    if not (gp.current or gp.queue or not getattr(gp, "auto_disconnect", True)):
+                        continue
+                    guild = self.get_guild(gid)
+                    v_channel = getattr(vc, "channel", None)
+                    if v_channel is None and guild and guild.me and guild.me.voice:
+                        v_channel = guild.me.voice.channel
+                    if v_channel is None:
+                        continue
 
-                if cur_item:
-                    resume_item = dict(cur_item)
-                    if elapsed > 0 and not resume_item.get("is_live"):
-                        resume_item["start_offset"] = elapsed
-                    resume_item["_is_resumed_segment"] = True
-                    async with gp.lock:
-                        gp.queue.insert(0, resume_item)
-                gp._active_playable_id = None
-                gp.play_next_event.set()
-                gp.queue_event.set()
-                gp.ensure_audio_task()
-                logging.getLogger("discord.player").warning(
-                    "[Lavalink] Recovered guild %s onto node [%s] (offset=%ss)",
-                    gid,
-                    getattr(target_node, "identifier", "?"),
-                    elapsed,
-                )
-
-    async def _failover_players_from_node(self, dead_node, standby_node):
-        if wavelink is None or standby_node is None:
-            return
-        async with self._failover_lock:
-            if getattr(self, "_hot_restart_requested", False) or self.is_closed():
-                return
-            dead_id = getattr(dead_node, "identifier", None)
-            for gid, gp in list(self.players.items()):
-                vc = gp.voice_client
-                if vc is None or not gp.is_lavalink_vc(vc):
-                    continue
-                vc_node = getattr(vc, "node", None)
-                is_on_dead = (vc_node is dead_node) or (dead_id and getattr(vc_node, "identifier", None) == dead_id)
-                if not is_on_dead:
-                    continue
-                if not (gp.current or gp.queue or not getattr(gp, "auto_disconnect", True)):
-                    continue
-
-                guild = self.get_guild(gid)
-                v_channel = getattr(vc, "channel", None)
-                if v_channel is None and guild and guild.me and guild.me.voice:
-                    v_channel = guild.me.voice.channel
-                if v_channel is None:
-                    continue
-
-                elapsed = gp.get_elapsed_seconds() if (gp.vc_is_playing() or gp.vc_is_paused()) else 0
-                cur_item = gp.current_meta or gp.current
-                migrated = False
-                if SafeWavelinkPlayer is not None and hasattr(SafeWavelinkPlayer, "create_migrated"):
-                    try:
-                        gp.voice_client = await SafeWavelinkPlayer.create_migrated(self, v_channel, standby_node, vc)
-                        migrated = True
-                    except Exception as mig_exc:
-                        logging.getLogger("discord.player").info(
-                            "[Lavalink] Seamless migration fallback in guild %s: %s",
-                            gid,
-                            mig_exc,
-                        )
-                if not migrated:
+                    elapsed = gp.get_elapsed_seconds() if (gp.current and not gp.current.get("is_live")) else 0
+                    cur_item = gp.current_meta or gp.current
                     try:
                         if hasattr(vc, "cleanup"):
                             vc.cleanup()
@@ -1315,38 +1232,128 @@ class MusicBot(commands.Bot):
                         except Exception:
                             pass
                     try:
-                        wl_cls = self.wavelink_manager.make_player_cls(standby_node)
+                        wl_cls = self.wavelink_manager.make_player_cls(target_node)
                         new_vc = await asyncio.wait_for(
-                            v_channel.connect(cls=wl_cls, self_deaf=True, timeout=10.0, reconnect=True),
-                            timeout=10.0,
+                            v_channel.connect(cls=wl_cls, self_deaf=True, timeout=12.0, reconnect=True),
+                            timeout=14.0,
                         )
                         gp.voice_client = new_vc
                     except Exception as exc:
+                        if gp.voice_client is vc:
+                            gp.voice_client = None
                         logging.getLogger("discord.player").warning(
-                            "[Lavalink] Standby failover connect failed in guild %s: %s",
+                            "[Lavalink] Node reconnect recovery failed in guild %s: %s",
                             gid,
                             exc,
                         )
                         continue
 
-                if cur_item:
-                    resume_item = dict(cur_item)
-                    if elapsed > 0 and not resume_item.get("is_live"):
-                        resume_item["start_offset"] = elapsed
-                    resume_item["_is_resumed_segment"] = True
-                    async with gp.lock:
-                        gp.queue.insert(0, resume_item)
-                gp._active_playable_id = None
-                gp.play_next_event.set()
-                gp.queue_event.set()
-                gp.ensure_audio_task()
-                logging.getLogger("discord.player").warning(
-                    "[Lavalink] Failed over guild %s from [%s] to standby [%s] (offset=%ss)",
-                    gid,
-                    dead_id,
-                    getattr(standby_node, "identifier", "?"),
-                    elapsed,
-                )
+                    if cur_item:
+                        resume_item = dict(cur_item)
+                        if elapsed > 0 and not resume_item.get("is_live"):
+                            resume_item["start_offset"] = elapsed
+                        resume_item["_is_resumed_segment"] = True
+                        async with gp.lock:
+                            gp.queue.insert(0, resume_item)
+                    gp._active_playable_id = None
+                    gp.play_next_event.set()
+                    gp.queue_event.set()
+                    if self.players.get(gid) is not gp:
+                        self.players[gid] = gp
+                    gp.ensure_audio_task()
+                    logging.getLogger("discord.player").warning(
+                        "[Lavalink] Recovered guild %s onto node [%s] (offset=%ss)",
+                        gid,
+                        getattr(target_node, "identifier", "?"),
+                        elapsed,
+                    )
+
+    async def _failover_players_from_node(self, dead_node, standby_node):
+        if wavelink is None or standby_node is None:
+            return
+        async with self._failover_lock:
+            if getattr(self, "_hot_restart_requested", False) or self.is_closed():
+                return
+            dead_id = getattr(dead_node, "identifier", None)
+            for gid, gp in list(self.players.items()):
+                async with gp.connect_lock:
+                    vc = gp.voice_client
+                    if vc is None or not gp.is_lavalink_vc(vc):
+                        continue
+                    vc_node = getattr(vc, "node", None)
+                    is_on_dead = (vc_node is dead_node) or (dead_id and getattr(vc_node, "identifier", None) == dead_id)
+                    if not is_on_dead:
+                        continue
+                    if not (gp.current or gp.queue or not getattr(gp, "auto_disconnect", True)):
+                        continue
+
+                    guild = self.get_guild(gid)
+                    v_channel = getattr(vc, "channel", None)
+                    if v_channel is None and guild and guild.me and guild.me.voice:
+                        v_channel = guild.me.voice.channel
+                    if v_channel is None:
+                        continue
+
+                    elapsed = gp.get_elapsed_seconds() if (gp.vc_is_playing() or gp.vc_is_paused()) else 0
+                    cur_item = gp.current_meta or gp.current
+                    migrated = False
+                    if SafeWavelinkPlayer is not None and hasattr(SafeWavelinkPlayer, "create_migrated"):
+                        try:
+                            gp.voice_client = await SafeWavelinkPlayer.create_migrated(self, v_channel, standby_node, vc)
+                            migrated = True
+                        except Exception as mig_exc:
+                            logging.getLogger("discord.player").info(
+                                "[Lavalink] Seamless migration fallback in guild %s: %s",
+                                gid,
+                                mig_exc,
+                            )
+                    if not migrated:
+                        try:
+                            if hasattr(vc, "cleanup"):
+                                vc.cleanup()
+                        except Exception:
+                            pass
+                        if guild is not None:
+                            try:
+                                await guild.change_voice_state(channel=None)
+                                await asyncio.sleep(0.4)
+                            except Exception:
+                                pass
+                        try:
+                            wl_cls = self.wavelink_manager.make_player_cls(standby_node)
+                            new_vc = await asyncio.wait_for(
+                                v_channel.connect(cls=wl_cls, self_deaf=True, timeout=10.0, reconnect=True),
+                                timeout=10.0,
+                            )
+                            gp.voice_client = new_vc
+                        except Exception as exc:
+                            logging.getLogger("discord.player").warning(
+                                "[Lavalink] Standby failover connect failed in guild %s: %s",
+                                gid,
+                                exc,
+                            )
+                            continue
+
+                    if cur_item:
+                        resume_item = dict(cur_item)
+                        if elapsed > 0 and not resume_item.get("is_live"):
+                            resume_item["start_offset"] = elapsed
+                        resume_item["_is_resumed_segment"] = True
+                        async with gp.lock:
+                            gp.queue.insert(0, resume_item)
+                    gp._active_playable_id = None
+                    gp.play_next_event.set()
+                    gp.queue_event.set()
+                    if self.players.get(gid) is not gp:
+                        self.players[gid] = gp
+                    gp.ensure_audio_task()
+                    logging.getLogger("discord.player").warning(
+                        "[Lavalink] Failed over guild %s from [%s] to standby [%s] (offset=%ss)",
+                        gid,
+                        dead_id,
+                        getattr(standby_node, "identifier", "?"),
+                        elapsed,
+                    )
 
     def get_player(self, guild_id: int) -> GuildPlayer:
         if guild_id not in self.players:
@@ -2230,23 +2237,33 @@ async def lyrics(interaction: discord.Interaction, query: Optional[str] = None, 
 async def volume(interaction: discord.Interaction, level: int):
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     if level < 1 or level > 200:
-        return await interaction.response.send_message(bot.i18n.get("CMD_VOLUME_RANGE", loc), ephemeral=True)
+        return await _safe_reply(interaction, content=bot.i18n.get("CMD_VOLUME_RANGE", loc), ephemeral=True)
     player = bot.players.get(interaction.guild_id)
     if not player:
         dj_ok, dj_role_id = _has_dj_permission(bot, interaction.guild, interaction.user, voice_channel=None)
         if not dj_ok and dj_role_id:
-            return await interaction.response.send_message(bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>"), ephemeral=True)
+            return await _safe_reply(interaction, content=bot.i18n.get("CMD_DJROLE_REQUIRED", loc, role=f"<@&{dj_role_id}>"), ephemeral=True)
         perms = getattr(interaction.user, "guild_permissions", None)
         is_admin = bool(perms and (perms.administrator or perms.manage_guild))
-        if not is_admin and not dj_role_id and not await bot.is_owner(interaction.user):
-            # When DJ role is unset and nothing is playing, restrict persistent server volume changes to admins
-            denied_vol = {
-                "zh_TW": "❌ 未播放時僅伺服器管理員（或 DJ 身分組）可變更預設音量。",
-                "zh_CN": "❌ 未播放时仅服务器管理员（或 DJ 身份组）可变更默认音量。",
-                "en_US": "❌ When nothing is playing, only admins (or DJ role) can change the saved server volume.",
-                "ja_JP": "❌ 未再生時は管理者（または DJ ロール）のみサーバー音量を変更できます。",
-            }
-            return await interaction.response.send_message(denied_vol.get(loc, denied_vol["en_US"]), ephemeral=True)
+        if not is_admin and not dj_role_id:
+            owner_id = getattr(bot, "owner_id", None)
+            owner_ids = getattr(bot, "owner_ids", None)
+            if owner_id is not None:
+                is_owner = (interaction.user.id == owner_id)
+            elif owner_ids:
+                is_owner = (interaction.user.id in owner_ids)
+            else:
+                if not await _safe_defer(interaction, ephemeral=False):
+                    return
+                is_owner = await bot.is_owner(interaction.user)
+            if not is_owner:
+                denied_vol = {
+                    "zh_TW": "❌ 未播放時僅伺服器管理員（或 DJ 身分組）可變更預設音量。",
+                    "zh_CN": "❌ 未播放时仅服务器管理员（或 DJ 身份组）可变更默认音量。",
+                    "en_US": "❌ When nothing is playing, only admins (or DJ role) can change the saved server volume.",
+                    "ja_JP": "❌ 未再生時は管理者（または DJ ロール）のみサーバー音量を変更できます。",
+                }
+                return await _safe_reply(interaction, content=denied_vol.get(loc, denied_vol["en_US"]), ephemeral=True)
         if not await _safe_defer(interaction, ephemeral=False):
             return
         bot.update_guild_setting(interaction.guild_id, volume=level / 100.0)
@@ -2273,15 +2290,13 @@ async def equalizer(interaction: discord.Interaction, preset: app_commands.Choic
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.players.get(interaction.guild_id)
     if not player or not player.voice_client:
-        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
+        return await _safe_reply(interaction, content=bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     if interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
-        return await interaction.response.send_message(err_msg, ephemeral=True)
-    try:
-        await interaction.response.defer(ephemeral=True)
-    except (discord.NotFound, discord.HTTPException):
+        return await _safe_reply(interaction, content=err_msg, ephemeral=True)
+    if not await _safe_defer(interaction, ephemeral=True):
         return
     if preset.value != "flat":
         is_patron = await bot.entitlement_manager.can_use_equalizer(interaction.user.id, interaction.guild_id)
@@ -2293,9 +2308,9 @@ async def equalizer(interaction: discord.Interaction, preset: app_commands.Choic
             )
             view = discord.ui.View()
             view.add_item(discord.ui.Button(label=bot.i18n.get("PATREON_BTN_LABEL", loc), url=PATREON_URL, style=discord.ButtonStyle.link))
-            return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-    await player.set_eq(preset.value)
+            return await _safe_reply(interaction, embed=embed, view=view, ephemeral=True)
     player.eq_enabled_by = interaction.user.id if preset.value != "flat" else None
+    await player.set_eq(preset.value)
     eq_label = EQ_LABELS.get(loc, EQ_LABELS["zh_TW"]).get(preset.value, str(preset.name))
     await _safe_reply(interaction, content=bot.i18n.get("CMD_EQ_SET", loc, label=eq_label), ephemeral=True)
 
@@ -2315,17 +2330,15 @@ async def filter_cmd(interaction: discord.Interaction, preset: app_commands.Choi
     loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
     player = bot.players.get(interaction.guild_id)
     if not player or not player.voice_client:
-        return await interaction.response.send_message(bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
+        return await _safe_reply(interaction, content=bot.i18n.get("CMD_NO_TRACK", loc), ephemeral=True)
     if not player.is_lavalink_vc():
-        return await interaction.response.send_message(bot.i18n.get("CMD_FILTER_LAVALINK_ONLY", loc), ephemeral=True)
+        return await _safe_reply(interaction, content=bot.i18n.get("CMD_FILTER_LAVALINK_ONLY", loc), ephemeral=True)
     if interaction.guild_id not in bot.guild_locales:
         player._detected_locale = loc
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
-        return await interaction.response.send_message(err_msg, ephemeral=True)
-    try:
-        await interaction.response.defer(ephemeral=True)
-    except (discord.NotFound, discord.HTTPException):
+        return await _safe_reply(interaction, content=err_msg, ephemeral=True)
+    if not await _safe_defer(interaction, ephemeral=True):
         return
     if preset.value != "off":
         has_vip = await bot.entitlement_manager.can_use_filter(interaction.user.id, interaction.guild_id)
@@ -2337,9 +2350,9 @@ async def filter_cmd(interaction: discord.Interaction, preset: app_commands.Choi
             )
             view = discord.ui.View()
             view.add_item(discord.ui.Button(label=bot.i18n.get("PATREON_BTN_LABEL", loc), url=PATREON_URL, style=discord.ButtonStyle.link))
-            return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-    await player.set_filter(preset.value)
+            return await _safe_reply(interaction, embed=embed, view=view, ephemeral=True)
     player.filter_enabled_by = interaction.user.id if preset.value != "off" else None
+    await player.set_filter(preset.value)
     flt_label = FILTER_LABELS.get(loc, FILTER_LABELS["zh_TW"]).get(preset.value, str(preset.name))
     await _safe_reply(interaction, content=bot.i18n.get("CMD_FILTER_SET", loc, label=flt_label), ephemeral=True)
 

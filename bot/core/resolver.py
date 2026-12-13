@@ -3511,8 +3511,8 @@ class UniversalResolver:
             if not fut.done():
                 fut.set_result(None)
             async with self._flight_lock:
-                if self._in_flight_streams.get(flight_key) is fut:
-                    self._in_flight_streams.pop(flight_key, None)
+                if self._in_flight_streams.get(cache_key) is fut:
+                    self._in_flight_streams.pop(cache_key, None)
 
     def _clean_title_for_fallback(self, title: str) -> str:
         return self._clean_title_for_comparison(title)

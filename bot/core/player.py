@@ -467,11 +467,11 @@ class EQSelect(discord.ui.Select):
                 view.add_item(discord.ui.Button(label=self.player.bot.i18n.get("PATREON_BTN_LABEL", loc), url=patreon_url, style=discord.ButtonStyle.link))
                 return await _safe_interaction_reply(interaction, embed=embed, view=view, ephemeral=True)
 
-        await self.player.set_eq(selected)
         if selected != "flat":
             self.player.eq_enabled_by = interaction.user.id
         else:
             self.player.eq_enabled_by = None
+        await self.player.set_eq(selected)
         label = EQ_LABELS.get(loc, EQ_LABELS["zh_TW"])[selected]
         await _safe_interaction_reply(
             interaction,
@@ -2986,9 +2986,17 @@ class GuildPlayer:
                     ):
                         curr_snap = self.current or {}
                         exp_dur = _sanitize_duration_sec(curr_snap.get("duration"))
-                        elapsed_pos = self.get_elapsed_seconds()
-                        wall_elapsed = max(0.0, (self.pause_time if self.pause_time > 0.0 else time.time()) - self.track_start_time)
-                        best_elapsed = max(elapsed_pos, int(wall_elapsed)) if elapsed_pos == 0 else elapsed_pos
+                        last_pos_ms = getattr(self.voice_client, "_last_position", None)
+                        bridge_off = float(getattr(self, "_bridge_time_offset", 0.0) or 0.0)
+                        last_pos_sec = int(int(last_pos_ms) // 1000) if last_pos_ms is not None else 0
+                        flt = getattr(self, "current_filter", "off")
+                        ts_speed = 1.18 if flt == "nightcore" else (0.85 if flt == "vaporwave" else 1.0)
+                        seg_wall = max(
+                            0.0,
+                            (self.pause_time if self.pause_time > 0.0 else time.time()) - (self.track_start_time + start_off),
+                        )
+                        wall_elapsed = int(start_off + seg_wall * ts_speed)
+                        best_elapsed = max(int(last_pos_sec + bridge_off), wall_elapsed) if last_pos_sec > 0 else wall_elapsed
                         if (
                             not self.is_manual_interruption
                             and not self.is_restarting_stream
