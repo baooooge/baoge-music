@@ -1749,17 +1749,18 @@ class UniversalResolver:
         song_m = re.search(r"/song/(?:[^/]+/)?(\d+)", unquoted_url)
         song_id = song_m.group(1) if song_m else None
 
-        lookup_single_id = target_id or song_id
-        if lookup_single_id or album_id:
+        lookup_single_id = song_id or (target_id if not album_id else None)
+        if album_id or lookup_single_id:
             try:
-                if lookup_single_id:
-                    api_url = f"https://itunes.apple.com/lookup?id={lookup_single_id}&country={country}"
-                else:
+                if album_id:
                     api_url = f"https://itunes.apple.com/lookup?id={album_id}&entity=song&country={country}"
+                else:
+                    api_url = f"https://itunes.apple.com/lookup?id={lookup_single_id}&country={country}"
                 api_status, api_raw, _ = await self._safe_get_raw(api_url, timeout=6.0)
                 if api_status == 200 and api_raw:
                     api_data = json.loads(api_raw.decode("utf-8", errors="ignore"))
                     api_results = []
+                    selected_idx = None
                     for item in (api_data.get("results") or []):
                         if not isinstance(item, dict) or item.get("wrapperType") != "track":
                             continue
@@ -1779,11 +1780,15 @@ class UniversalResolver:
                             "track_name": t_name,
                             "artist_name": art_name,
                         })
-                        if lookup_single_id:
+                        if not album_id and lookup_single_id:
                             return api_results
+                        if album_id and target_id and selected_idx is None and str(item.get("trackId", "")) == target_id:
+                            selected_idx = len(api_results) - 1
                         if len(api_results) >= 100:
                             break
                     if api_results:
+                        if selected_idx is not None and 0 < selected_idx < len(api_results):
+                            api_results = api_results[selected_idx:] + api_results[:selected_idx]
                         return api_results
             except Exception:
                 pass
@@ -1842,13 +1847,15 @@ class UniversalResolver:
                             album_artist = (album_art_node.get("name") or "").strip()
 
                         tracks = node.get("tracks") or node.get("track") or []
-                        matched_single = None
+                        selected_idx = None
                         album_results = []
 
                         for tr in tracks:
                             if not isinstance(tr, dict):
                                 continue
                             tr_name = (tr.get("name") or "").strip()
+                            if not tr_name:
+                                continue
                             tr_url = tr.get("url") or ""
                             tr_art_node = tr.get("byArtist", [])
                             tr_art = ""
@@ -1874,15 +1881,13 @@ class UniversalResolver:
                                 str(tr.get("id", "")) == target_id
                                 or re.search(rf"(?:[?&]i=|/){re.escape(target_id)}(?:\D|$)", tr_url)
                             ))
-                            if id_matched:
-                                matched_single = item_obj
-                                break
-                            elif tr_name:
-                                album_results.append(item_obj)
+                            album_results.append(item_obj)
+                            if id_matched and selected_idx is None:
+                                selected_idx = len(album_results) - 1
 
-                        if target_id and matched_single:
-                            return [matched_single]
-                        if not target_id and album_results:
+                        if album_results:
+                            if selected_idx is not None and 0 < selected_idx < len(album_results):
+                                album_results = album_results[selected_idx:] + album_results[:selected_idx]
                             return album_results[:100]
 
                     elif ntype in ("MusicGroup", "Person"):
