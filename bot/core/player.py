@@ -1486,7 +1486,13 @@ class GuildPlayer:
         exc = getattr(payload, "exception", None)
         self._last_track_failed = True
         self._last_track_exception_msg = str(exc or "")
-        logging.getLogger("discord.player").error("Lavalink track exception in guild %s: %s", self.guild_id, exc)
+        if "302" in self._last_track_exception_msg:
+            logging.getLogger("discord.player").warning(
+                "Lavalink HTTP 302 redirect in guild %s; retrying via AudioBridge",
+                self.guild_id,
+            )
+        else:
+            logging.getLogger("discord.player").error("Lavalink track exception in guild %s: %s", self.guild_id, exc)
 
     def handle_lavalink_track_stuck(self, payload):
         payload_id = getattr(getattr(payload, "track", None), "identifier", None)
@@ -2426,6 +2432,7 @@ class GuildPlayer:
                     or ".m3u8" in raw_stream_url.lower()
                     or any(k.lower() in ("referer", "origin") for k in hdrs)
                     or (bool(yt_proxy) and is_yt_raw)
+                    or bool(next_item.get("_prefer_bridge"))
                 )
                 if not needs_bridge:
                     try:
@@ -2993,7 +3000,10 @@ class GuildPlayer:
                         self._track_ended_with_error = False
                         self._last_track_was_stuck = False
                         fb_url = (self.current or {}).get("webpage_url") or next_item.get("webpage_url") or ""
-                        if fb_url and ("youtube.com" in fb_url or "youtu.be" in fb_url):
+                        exc_msg = getattr(self, "_last_track_exception_msg", "")
+                        is_yt_fb = bool(fb_url and ("youtube.com" in fb_url or "youtu.be" in fb_url))
+                        is_302_http = "302" in exc_msg
+                        if fb_url and (is_yt_fb or is_302_http):
                             retry_num = next_item.get("_http_retry_count", 0) + 1
                             retry_item = dict(next_item)
                             if self.current:
@@ -3004,7 +3014,8 @@ class GuildPlayer:
                                 retry_item["thumbnail"] = self.current.get("thumbnail") or retry_item.get("thumbnail")
                                 retry_item["webpage_url"] = fb_url
                             retry_item["search_query"] = fb_url
-                            retry_item["_lavalink_http_fallback"] = True
+                            if is_yt_fb:
+                                retry_item["_lavalink_http_fallback"] = True
                             retry_item["_force_refresh_http"] = True
                             retry_item["_http_retry_count"] = retry_num
                             retry_item["_is_resumed_segment"] = True
@@ -3031,8 +3042,7 @@ class GuildPlayer:
                             else:
                                 wall_elapsed = max(0.0, (self.pause_time if self.pause_time > 0.0 else time.time()) - self.track_start_time)
                                 elapsed = max(self.get_elapsed_seconds(), int(wall_elapsed))
-                                exc_msg = getattr(self, "_last_track_exception_msg", "")
-                                if "302" in exc_msg:
+                                if is_302_http:
                                     retry_item["_prefer_bridge"] = True
                                     if elapsed >= 3.0:
                                         retry_item["start_offset"] = max(0, int(elapsed))

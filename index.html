@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="zh-Hant" data-theme="dark">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="description"
-        content="BaoGe Music Bot：開源的高保真 Discord 音樂機器人，支援 YouTube、Bilibili、StreetVoice、KKBOX、Spotify 與 Apple Music，無廣告、免 API 金鑰。">
-    <title>一款開源的 Discord 音樂機器人 | BaoGe Music Bot</title>
+        content="BaoGe Music：開源的高音質 Discord 音樂機器人，支援 YouTube、YouTube Music、Spotify、Apple Music、KKBOX、StreetVoice、Bilibili 與 SoundCloud，內建互動面板、歌詞查詢、等化器與音效濾鏡，無廣告、免設定金鑰。">
+    <title>一款開源的 Discord 音樂機器人 | BaoGe Music</title>
     <link rel="icon" href="/favicon.png?v=2" type="image/png">
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -15,59 +15,8 @@
         href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,600;0,9..144,900;1,9..144,500;1,9..144,800&family=Noto+Serif+TC:wght@700;900&family=Noto+Sans+TC:wght@400;500;700&family=JetBrains+Mono:wght@400;700&display=swap">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css">
 
-    <script>
-        (function () {
-            const theme = localStorage.getItem('theme') || 'dark';
-            document.documentElement.setAttribute('data-theme', theme);
-        })();
-    </script>
-
     <style>
         :root {
-            color-scheme: dark;
-            --paper: #000000;
-            --paper-2: #141414;
-            --card: #0a0a0a;
-            --ink: #f0f0ee;
-            --ink-2: #c4c4c0;
-            --ink-3: #868682;
-            --line: #f0f0ee;
-            --orange: #f0f0ee;
-            --mustard: #bdbdb8;
-            --on-ink: #000000;
-            --shadow-hard: 6px 6px 0 var(--ink);
-            --on-accent: #000000;
-            --tag-fg: #f0f0ee;
-            --eq: #000000;
-            --term-accent: #f0f0ee;
-            --cta-em: #000000;
-            --ring: rgba(255, 255, 255, .14);
-            --ring-2: rgba(255, 255, 255, .1);
-        }
-
-        :root[data-theme="light"] {
-            color-scheme: light;
-            --paper: #efefed;
-            --paper-2: #e2e2df;
-            --card: #fafaf8;
-            --ink: #0d0d0d;
-            --ink-2: #454545;
-            --ink-3: #8a8a86;
-            --line: #0d0d0d;
-            --orange: #0d0d0d;
-            --mustard: #d4d4d0;
-            --on-ink: #efefed;
-            --shadow-hard: 6px 6px 0 var(--ink);
-            --on-accent: #fafaf8;
-            --tag-fg: #0d0d0d;
-            --eq: #d4d4d0;
-            --term-accent: #efefed;
-            --cta-em: #d4d4d0;
-            --ring: rgba(0, 0, 0, .14);
-            --ring-2: rgba(0, 0, 0, .1);
-        }
-
-        :root[data-theme="dark"] {
             color-scheme: dark;
             --paper: #000000;
             --paper-2: #141414;
@@ -631,13 +580,7 @@
             box-shadow: var(--shadow-hard);
             padding: 32px;
             position: relative;
-            transition: transform 200ms cubic-bezier(.16, 1, .3, 1), box-shadow 200ms ease;
             min-width: 0;
-        }
-
-        .card:hover {
-            transform: translate(-3px, -3px) rotate(0deg) !important;
-            box-shadow: 9px 9px 0 var(--line);
         }
 
         .card h3 {
@@ -759,13 +702,6 @@
             border-radius: 99px;
             font-size: 0.78rem;
             font-weight: 700;
-            transition: all 120ms ease;
-        }
-
-        .chip:hover {
-            background: var(--on-accent);
-            color: var(--orange);
-            transform: rotate(-3deg);
         }
 
         .big {
@@ -962,9 +898,8 @@
 
         .tickets {
             display: grid;
-            grid-template-columns: 1fr;
-            max-width: 680px;
-            margin: 0 auto;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 28px;
             min-width: 0;
         }
 
@@ -975,13 +910,12 @@
             border: 2px solid var(--line);
             box-shadow: var(--shadow-hard);
             position: relative;
-            transition: transform 200ms cubic-bezier(.16, 1, .3, 1);
             min-width: 0;
             transform: rotate(-0.5deg);
         }
 
-        .ticket:hover {
-            transform: rotate(0) translateY(-4px);
+        .ticket:nth-child(even) {
+            transform: rotate(0.5deg);
         }
 
         .ticket::before,
@@ -1308,6 +1242,400 @@
             right: 14px;
         }
 
+        .invite-list {
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }
+
+        .invite-item {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 14px;
+            padding: 16px 18px;
+            border: 2px solid var(--line);
+            background: var(--paper-2);
+        }
+
+        .invite-info h4 {
+            font-family: 'Noto Serif TC', serif;
+            font-size: 1.05rem;
+            font-weight: 900;
+            margin-bottom: 2px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .invite-info p {
+            font-size: 0.8rem;
+            color: var(--ink-2);
+            font-weight: 500;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin: 0;
+        }
+
+        .panel-grid {
+            display: grid;
+            grid-template-columns: 1.05fr 0.95fr;
+            gap: 28px;
+            align-items: start;
+            min-width: 0;
+        }
+
+        .mock-panel {
+            background: var(--card);
+            border: 2px solid var(--line);
+            box-shadow: var(--shadow-hard);
+            padding: 26px;
+            min-width: 0;
+        }
+
+        .mock-embed {
+            border-left: 4px solid var(--orange);
+            background: var(--paper-2);
+            padding: 16px 18px;
+            margin-bottom: 16px;
+        }
+
+        .mock-embed-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            font-size: 0.78rem;
+            font-weight: 700;
+            color: var(--ink-3);
+            margin-bottom: 6px;
+        }
+
+        .mock-embed-title {
+            font-family: 'Noto Serif TC', serif;
+            font-weight: 900;
+            font-size: 1.08rem;
+            margin-bottom: 8px;
+        }
+
+        .mock-meta {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 10px 12px;
+            font-size: 0.78rem;
+            margin: 10px 0 12px;
+        }
+
+        .mock-meta>div span {
+            display: block;
+            font-size: 0.68rem;
+            color: var(--ink-3);
+            font-weight: 700;
+        }
+
+        .mock-meta>div strong {
+            font-weight: 700;
+            color: var(--ink);
+        }
+
+        .mock-rows {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .mock-row {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 8px;
+        }
+
+        .mock-btn {
+            border: 2px solid var(--line);
+            background: var(--paper-2);
+            color: var(--ink);
+            font-size: 0.78rem;
+            font-weight: 700;
+            padding: 8px 6px;
+            text-align: center;
+            border-radius: 6px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .mock-btn.primary {
+            background: #2fb36a;
+            color: #0d0d0d;
+            border-color: var(--line);
+        }
+
+        .mock-btn.danger {
+            background: #e05347;
+            color: #ffffff;
+            border-color: var(--line);
+        }
+
+        .mock-select {
+            border: 2px solid var(--line);
+            background: var(--paper-2);
+            color: var(--ink-2);
+            padding: 9px 14px;
+            border-radius: 6px;
+            font-size: 0.8rem;
+            font-weight: 700;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .mock-note {
+            margin-top: 14px;
+            font-size: 0.85rem;
+            color: var(--ink-2);
+            font-weight: 500;
+        }
+
+        .dsp-stack {
+            display: flex;
+            flex-direction: column;
+            gap: 24px;
+            min-width: 0;
+        }
+
+        .dsp-card {
+            background: var(--card);
+            border: 2px solid var(--line);
+            box-shadow: var(--shadow-hard);
+            padding: 26px;
+            position: relative;
+            min-width: 0;
+        }
+
+        .dsp-card h3 {
+            font-family: 'Noto Serif TC', serif;
+            font-size: 1.25rem;
+            font-weight: 900;
+            margin-bottom: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .dsp-card p {
+            font-size: 0.9rem;
+            color: var(--ink-2);
+            margin-bottom: 14px;
+            font-weight: 500;
+        }
+
+        .preset-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .preset-pill {
+            border: 2px solid var(--line);
+            background: var(--paper-2);
+            padding: 5px 12px;
+            border-radius: 99px;
+            font-size: 0.8rem;
+            font-weight: 700;
+        }
+
+        .preset-pill code {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.74rem;
+            opacity: 0.72;
+            margin-left: 4px;
+        }
+
+        .cmd-tabs {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 28px;
+        }
+
+        .cmd-tab {
+            border: 2px solid var(--line);
+            background: var(--card);
+            color: var(--ink);
+            border-radius: 99px;
+            padding: 8px 18px;
+            min-height: 40px;
+            font: inherit;
+            font-size: 0.86rem;
+            font-weight: 700;
+            cursor: pointer;
+            box-shadow: 3px 3px 0 var(--line);
+            transition: transform 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+        }
+
+        .cmd-tab:hover {
+            transform: translate(1px, 1px);
+            box-shadow: 2px 2px 0 var(--line);
+        }
+
+        .cmd-tab.active {
+            background: var(--mustard);
+            color: #1b1612;
+            transform: translate(2px, 2px);
+            box-shadow: 1px 1px 0 var(--line);
+        }
+
+        .cmd-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 18px;
+            min-width: 0;
+        }
+
+        .cmd-card {
+            background: var(--card);
+            border: 2px solid var(--line);
+            box-shadow: 4px 4px 0 var(--line);
+            padding: 18px 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            min-width: 0;
+        }
+
+        .cmd-card.is-hidden {
+            display: none;
+        }
+
+        .cmd-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .cmd-name {
+            font-family: 'JetBrains Mono', monospace;
+            font-weight: 700;
+            font-size: 0.94rem;
+            word-break: break-word;
+        }
+
+        .cmd-badges {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+
+        .cmd-alias {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.72rem;
+            font-weight: 700;
+            padding: 2px 9px;
+            border: 1.5px solid var(--line);
+            border-radius: 99px;
+            background: var(--paper-2);
+        }
+
+        .cmd-badge {
+            font-size: 0.7rem;
+            font-weight: 700;
+            padding: 2px 9px;
+            border-radius: 99px;
+            border: 1.5px solid var(--line);
+            letter-spacing: 0.5px;
+        }
+
+        .cmd-badge.vip {
+            background: var(--mustard);
+            color: #1b1612;
+        }
+
+        .cmd-badge.free {
+            background: var(--orange);
+            color: var(--on-accent);
+        }
+
+        .cmd-desc {
+            font-size: 0.88rem;
+            color: var(--ink-2);
+            font-weight: 500;
+            line-height: 1.65;
+        }
+
+        .plans-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 28px;
+            min-width: 0;
+        }
+
+        .plan-card {
+            background: var(--card);
+            border: 2px solid var(--line);
+            box-shadow: var(--shadow-hard);
+            padding: 32px;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            gap: 24px;
+            min-width: 0;
+        }
+
+        .plan-card.vip {
+            background: var(--paper-2);
+            box-shadow: 8px 8px 0 var(--orange);
+        }
+
+        .plan-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-bottom: 12px;
+        }
+
+        .plan-head h3 {
+            font-family: 'Noto Serif TC', serif;
+            font-size: 1.5rem;
+            font-weight: 900;
+        }
+
+        .plan-sub {
+            color: var(--ink-2);
+            font-size: 0.92rem;
+            font-weight: 500;
+            margin-bottom: 18px;
+        }
+
+        .plan-list {
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .plan-list li {
+            display: flex;
+            align-items: flex-start;
+            gap: 10px;
+            font-size: 0.92rem;
+            font-weight: 500;
+        }
+
+        .plan-list li i {
+            margin-top: 5px;
+            color: var(--orange);
+            flex-shrink: 0;
+        }
+
         @media (max-width: 1200px) {
             .nav-links a {
                 padding: 6px 8px;
@@ -1374,7 +1702,7 @@
                 height: 22px;
             }
 
-            .nav-right .icon-btn:not(.menu-btn):not([onclick*="toggleTheme"]) {
+            .nav-right .icon-btn:not(.menu-btn) {
                 display: none;
             }
 
@@ -1424,6 +1752,13 @@
 
             .sec-head p {
                 grid-column: 1;
+            }
+
+            .panel-grid,
+            .cmd-grid,
+            .plans-grid,
+            .tickets {
+                grid-template-columns: 1fr;
             }
         }
 
@@ -1624,6 +1959,31 @@
                 justify-content: center;
             }
 
+            .mock-panel,
+            .dsp-card,
+            .plan-card {
+                padding: 20px 16px;
+                box-shadow: 4px 4px 0 var(--line);
+            }
+
+            .mock-row {
+                grid-template-columns: repeat(2, 1fr);
+            }
+
+            .cmd-card {
+                padding: 16px;
+            }
+
+            .invite-item {
+                flex-direction: column;
+                align-items: stretch;
+            }
+
+            .invite-item .btn {
+                width: 100%;
+                justify-content: center;
+            }
+
             summary {
                 padding: 14px 16px;
                 font-size: 0.96rem;
@@ -1728,15 +2088,15 @@
 <body>
     <nav class="nav">
         <div class="wrap">
-            <a href="#top" class="brand"><span class="brand-disc"></span>BaoGe <em>Music Bot</em></a>
+            <a href="#top" class="brand"><span class="brand-disc"></span>BaoGe <em>Music</em></a>
             <div class="nav-links" id="navLinks">
                 <a href="#features">特色</a>
+                <a href="#controls">控制台</a>
+                <a href="#commands">指令一覽</a>
+                <a href="#plans">VIP 特權</a>
                 <a href="#self-host">自行部署</a>
                 <a href="#nodes">節點</a>
                 <a href="#faq">常見問題</a>
-                <a href="#terms" onclick="openModal('termsModal')">服務條款</a>
-                <a href="#privacy" onclick="openModal('privacyModal')">隱私權政策</a>
-                <a href="https://bybaoge.com">總入口</a>
                 <a href="https://donate.bybaoge.com" target="_blank" rel="noopener noreferrer">贊助與支持</a>
             </div>
             <div class="nav-right">
@@ -1744,11 +2104,8 @@
                     rel="noopener noreferrer" title="GitHub" aria-label="GitHub"><i class="fab fa-github"></i></a>
                 <a class="icon-btn" href="https://donate.bybaoge.com" target="_blank" rel="noopener noreferrer"
                     title="贊助與支持" aria-label="贊助與支持"><i class="fas fa-heart"></i></a>
-                <button class="icon-btn" onclick="toggleTheme()" aria-label="Toggle Theme"><i id="themeIcon"
-                        class="fas fa-sun"></i></button>
-                <a class="btn btn-orange btn-sm hide-sm"
-                    href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=36785152&integration_type=0&scope=bot%20applications.commands"
-                    target="_blank" rel="noopener noreferrer">邀請機器人</a>
+                <button type="button" class="btn btn-orange btn-sm hide-sm"
+                    onclick="openModal('inviteModal')">邀請機器人</button>
                 <button class="icon-btn menu-btn" id="menuBtn" aria-label="Toggle Menu"><i id="menuIcon"
                         class="fas fa-bars"></i></button>
             </div>
@@ -1763,11 +2120,10 @@
                     </div>
                     <h1 class="reveal d1">你的群組，<br>值得一台<br><span class="under">好音樂機器人</span><span class="ital">.</span>
                     </h1>
-                    <p class="lead reveal d2">原生解析台灣主流串流，結合原音純化演算法與 SponsorBlock 智慧前奏跳轉，優先呈現母帶級錄音室版本。</p>
+                    <p class="lead reveal d2">支援 7 大主流串流平台點播，優先播放官方錄音室版本、自動跳過 MV 冗長片頭，並提供聊天室互動按鈕面板、即時歌詞與多款音效模式。</p>
                     <div class="hero-cta reveal d3">
-                        <a class="btn btn-orange"
-                            href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=36785152&integration_type=0&scope=bot%20applications.commands"
-                            target="_blank" rel="noopener noreferrer"><i class="fas fa-plus"></i>立即邀請</a>
+                        <button type="button" class="btn btn-orange" onclick="openModal('inviteModal')"><i
+                                class="fas fa-plus"></i>立即邀請</button>
                         <a class="btn" href="https://github.com/baooooge/baoge-music" target="_blank"
                             rel="noopener noreferrer"><i class="fab fa-github"></i>GitHub 專案</a>
                     </div>
@@ -1786,10 +2142,10 @@
 
         <div class="marquee" aria-label="Supported platforms">
             <div class="marquee-track">
-                <span>YouTube</span><span>Bilibili</span><span>StreetVoice</span><span>KKBOX</span><span>Spotify</span><span>Apple
-                    Music</span>
-                <span>YouTube</span><span>Bilibili</span><span>StreetVoice</span><span>KKBOX</span><span>Spotify</span><span>Apple
-                    Music</span>
+                <span>YouTube</span><span>YouTube Music</span><span>Spotify</span><span>Apple
+                    Music</span><span>KKBOX</span><span>StreetVoice</span><span>Bilibili</span><span>SoundCloud</span>
+                <span>YouTube</span><span>YouTube Music</span><span>Spotify</span><span>Apple
+                    Music</span><span>KKBOX</span><span>StreetVoice</span><span>Bilibili</span><span>SoundCloud</span>
             </div>
         </div>
 
@@ -1798,75 +2154,403 @@
                 <div class="sec-head reveal">
                     <div class="sec-no">01</div>
                     <h2>為了聽歌而生的<em>細節</em></h2>
-                    <p>每一項功能，都來自「只想好好聽歌」這個簡單的念頭。</p>
+                    <p>把好用的聽歌功能一次做好，讓你進語音頻道就能輕鬆點歌。</p>
                 </div>
                 <div class="collage">
                     <div class="card k1 reveal">
                         <span class="tag mono">PLATFORMS</span>
                         <i class="fas fa-earth-asia ic"></i>
-                        <h3>原生支援主流串流平台</h3>
-                        <p>全面相容 YouTube、Bilibili、StreetVoice、KKBOX、Spotify 與 Apple Music。免去任何繁複 API 金鑰申請，開箱即播。</p>
+                        <h3>7 大主流串流原生支援</h3>
+                        <p>全面支援 YouTube / YouTube Music、Spotify、Apple Music、KKBOX、StreetVoice、Bilibili 與
+                            SoundCloud，支援單曲、專輯、歌單與關鍵字自動補全搜尋，點歌更快速。</p>
                         <div class="chips">
-                            <span class="chip">YouTube</span><span class="chip">Bilibili</span><span
-                                class="chip">StreetVoice</span>
-                            <span class="chip">KKBOX</span><span class="chip">Spotify</span><span class="chip">Apple
+                            <span class="chip">YouTube</span><span class="chip">Spotify</span><span class="chip">Apple
                                 Music</span>
+                            <span class="chip">KKBOX</span><span class="chip">StreetVoice</span><span
+                                class="chip">Bilibili</span><span class="chip">SoundCloud</span>
                         </div>
                     </div>
                     <div class="card k2 reveal d1">
-                        <span class="tag mono">ZERO CONFIG</span>
+                        <span class="tag mono">ZERO API</span>
                         <div class="big">0<small>組 API 金鑰</small></div>
-                        <h3>開箱即用 · 零門檻部署</h3>
-                        <p>無需註冊第三方開發者帳號、不綁信用卡、不耗時審核，配置單一 Bot Token 即可秒速上線開播。</p>
+                        <h3>開箱即用 · 零門檻</h3>
+                        <p>邀請進伺服器馬上就能播歌，無廣告干擾；想自架也免申請任何第三方 API 金鑰。</p>
                     </div>
                     <div class="card k3 reveal">
-                        <span class="tag mono">PURITY FILTER</span>
+                        <span class="tag mono">STUDIO AUDIO</span>
                         <i class="fas fa-filter ic"></i>
-                        <h3>母帶級原音純化技術</h3>
-                        <p>自研加權打分演算法，自動濾除現場雜音（Live）、非官方翻唱（Cover）與短影音二創，精準鎖定官方錄音室母帶。</p>
+                        <h3>優先播放官方錄音室版</h3>
+                        <p>轉換時自動過濾Live、Cover與二創版本，優先挑選最純淨的官方音源。</p>
                     </div>
                     <div class="card k4 reveal d1">
-                        <span class="tag mono">DSP EQUALIZER</span>
-                        <i class="fas fa-sliders ic"></i>
-                        <h3>15 段動態硬體級 DSP 等化器</h3>
-                        <p>原音直通、重低音增強（Bass Boost）、清晰人聲與通透高音，快速切換專屬聲學音場。</p>
+                        <span class="tag mono">AUDIO FX</span>
+                        <i class="fas fa-wave-square ic"></i>
+                        <h3>高音質播放與豐富音效</h3>
+                        <p>提供清晰穩定的無廣告播放體驗，搭配等化器與多種音效濾鏡，隨時切換喜愛的聽感風格。</p>
                         <div class="eqbars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
                     </div>
                     <div class="card k5 reveal d2">
-                        <span class="tag mono">DYNAMIC UI</span>
-                        <i class="fas fa-hand-pointer ic"></i>
-                        <h3>免打指令 · 全動態互動面板</h3>
-                        <p>在聊天室即可透過即時按鈕一鍵掌控暫停、切歌、音量與循環，內建動態時間軸進度條與 ±15 秒無感快轉倒帶。</p>
+                        <span class="tag mono">AUTO SKIP INTRO</span>
+                        <i class="fas fa-forward-fast ic"></i>
+                        <h3>自動跳過 MV 片頭與對白</h3>
+                        <p>遇到開頭有冗長劇情、對白或非音樂片段的 MV，會自動略過直接進入主旋律。</p>
                     </div>
                     <div class="card k6 reveal">
-                        <span class="tag mono">SMART AUTOPLAY</span>
-                        <i class="fas fa-tower-broadcast ic"></i>
-                        <h3>頂級自動續播與 24/7 掛台</h3>
-                        <p>歌單播畢無縫銜接官方電台演算法續播，語音無人自動節能斷線；贊助解鎖 24/7 全天候常駐，打造公會專屬電台。</p>
+                        <span class="tag mono">SEAMLESS RESUME</span>
+                        <i class="fas fa-shield-halved ic"></i>
+                        <h3>維護重啟不丟歌單與進度</h3>
+                        <p>即使機器人更新或維護重啟，原本的待播隊列、播放進度、音量與音效設定都會自動保留並接續播放。</p>
                     </div>
                     <div class="card k7 reveal d1">
-                        <span class="tag mono">I18N LOCALES</span>
-                        <i class="fas fa-language ic"></i>
-                        <h3>四國語系自適應架構</h3>
-                        <p>原生內建繁體中文、簡體中文、英文與日文，依據伺服器所在區域智慧切換面板語系，亦支援指令手動即時覆蓋。</p>
+                        <span class="tag mono">SMART AUTOPLAY</span>
+                        <i class="fas fa-tower-broadcast ic"></i>
+                        <h3>自動續播、無人離線與 24/7 掛台</h3>
+                        <p>歌單播完自動推薦接續播放；頻道沒人聽時自動省電離開，VIP 伺服器可開啟 24/7 全天候常駐。</p>
                     </div>
                     <div class="card k8 reveal d2">
-                        <span class="tag mono">SPONSORBLOCK</span>
-                        <i class="fas fa-forward-fast ic"></i>
-                        <h3>SponsorBlock 智慧精華直達</h3>
-                        <p>串接全球開源標籤資料庫，精準裁切 MV 前後無關對白、廢話口播與無音片頭，開播秒入動聽主旋律。</p>
+                        <span class="tag mono">VOICE STATUS &amp; TOP</span>
+                        <i class="fas fa-chart-line ic"></i>
+                        <h3>語音狀態列顯示與熱門排行</h3>
+                        <p>自動在語音頻道狀態列顯示目前播放或暫停的曲目；內建 <code>/top</code> 查看本群本月、本群全時段與全球熱門榜。</p>
                     </div>
                     <div class="card k9 reveal">
-                        <span class="tag mono">STATE SNAPSHOT</span>
-                        <i class="fas fa-shield-halved ic"></i>
-                        <h3>軍規級重啟無感復原快照</h3>
-                        <p>伺服器維護或 Docker 容器重啟時，自動將播放進度秒數與隊列快照寫入安全持久層，重啟後秒速自律回連原語音續播。</p>
+                        <span class="tag mono">DJ &amp; VOTE SKIP</span>
+                        <i class="fas fa-user-shield ic"></i>
+                        <h3>免費 DJ 身分組與投票切歌</h3>
+                        <p>管理員可免費設定 <code>/djrole</code> 防止亂切歌或清空隊列；一般成員切歌採過半投票制，點播者、DJ 與管理員可直接跳過。</p>
                     </div>
                     <div class="card k10 reveal d1">
-                        <span class="tag mono">HIGH CONCURRENCY</span>
-                        <i class="fas fa-bolt-lightning ic"></i>
-                        <h3>300+ 併發極限優化與無縫熱重載</h3>
-                        <p>單主機通過 300 語音頻道高負載串流壓測。內建零中斷熱重載架構，核心解析邏輯即時更新，語音連線不掉線。</p>
+                        <span class="tag mono">I18N &amp; MULTI-BOT</span>
+                        <i class="fas fa-language ic"></i>
+                        <h3>四國語言與多頻道同時開播</h3>
+                        <p>內建繁體中文、簡體中文、英文與日文，依伺服器自動切換或用 <code>/language</code> 指定；搭配二號分機，同伺服器可在多個語音頻道同時播歌。</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="block" id="controls">
+            <div class="wrap">
+                <div class="sec-head reveal">
+                    <div class="sec-no">02</div>
+                    <h2>互動面板與 <em>音效模式</em></h2>
+                    <p>免打繁瑣指令，在聊天室按鈕直接控制播放、音量、快轉倒帶、歌詞與音效。</p>
+                </div>
+                <div class="panel-grid">
+                    <div class="mock-panel reveal">
+                        <div class="mock-embed">
+                            <div class="mock-embed-head">
+                                <span><i class="fas fa-compact-disc"></i> 正在播放</span>
+                                <span class="mono">Powered by BaoGe Music</span>
+                            </div>
+                            <div class="mock-embed-title">全動態 Discord 互動控制面板</div>
+                            <div class="mock-meta">
+                                <div><span>總長度</span><strong class="mono">03:54</strong></div>
+                                <div><span>隊列尚餘</span><strong class="mono">12</strong></div>
+                                <div><span>循環模式</span><strong>關閉</strong></div>
+                                <div><span>即時音量</span><strong class="mono">70%</strong></div>
+                                <div><span>EQ</span><strong>關閉</strong></div>
+                                <div><span>自動續播</span><strong>開啟</strong></div>
+                            </div>
+                            <div style="font-size:0.78rem; color:var(--ink-2);">點播者：BaoGe · 自動續播：開啟 · 無人離線：開啟</div>
+                        </div>
+                        <div class="mock-rows">
+                            <div class="mock-row">
+                                <div class="mock-btn">⏮️ 上一首</div>
+                                <div class="mock-btn primary">⏸️ 暫停</div>
+                                <div class="mock-btn">⏭️ 下一首</div>
+                                <div class="mock-btn danger">停止</div>
+                            </div>
+                            <div class="mock-row">
+                                <div class="mock-btn">隊列 (12)</div>
+                                <div class="mock-btn">歌詞</div>
+                                <div class="mock-btn">跳至指定</div>
+                                <div class="mock-btn">打亂</div>
+                            </div>
+                            <div class="mock-row">
+                                <div class="mock-btn">-15s</div>
+                                <div class="mock-btn">+15s</div>
+                                <div class="mock-btn">循環</div>
+                                <div class="mock-btn">自動續播</div>
+                            </div>
+                            <div class="mock-row">
+                                <div class="mock-btn">音量 -10%</div>
+                                <div class="mock-btn">音量 +10%</div>
+                                <div class="mock-btn">100%</div>
+                                <div class="mock-btn">清空</div>
+                            </div>
+                            <div class="mock-select">
+                                <span><i class="fas fa-sliders"></i> 等化器</span>
+                                <i class="fas fa-chevron-down"></i>
+                            </div>
+                        </div>
+                        <p class="mock-note">搭配 <code>/np</code>（或
+                            <code>/nowplaying</code>）可隨時查詢目前播放進度條，並提供一鍵「刷新進度」按鈕手動更新。
+                        </p>
+                    </div>
+                    <div class="dsp-stack">
+                        <div class="dsp-card reveal d1">
+                            <h3>
+                                <span><i class="fas fa-sliders"></i> 等化器</span>
+                                <span class="cmd-badge vip">VIP</span>
+                            </h3>
+                            <p>透過面板選單或 <code>/equalizer</code> 快速切換 4 種聽感預設，切換時不會蓋掉目前開啟的音效濾鏡。</p>
+                            <div class="preset-list">
+                                <span class="preset-pill">關閉 / 原音直通 <code>flat</code></span>
+                                <span class="preset-pill">重低音增強 <code>bass</code></span>
+                                <span class="preset-pill">清晰人聲 <code>vocal</code></span>
+                                <span class="preset-pill">通透高音 <code>treble</code></span>
+                            </div>
+                        </div>
+                        <div class="dsp-card reveal d2">
+                            <h3>
+                                <span><i class="fas fa-wand-magic-sparkles"></i> 音效濾鏡</span>
+                                <span class="cmd-badge vip">VIP</span>
+                            </h3>
+                            <p>透過 <code>/filter</code> 套用多款趣味與氛圍音效，可與等化器同時搭配使用。</p>
+                            <div class="preset-list">
+                                <span class="preset-pill">關閉 <code>off</code></span>
+                                <span class="preset-pill">Nightcore 加速升調 <code>nightcore</code></span>
+                                <span class="preset-pill">8D 環繞音效 <code>8d</code></span>
+                                <span class="preset-pill">Vaporwave 慢速降調 <code>vaporwave</code></span>
+                                <span class="preset-pill">KTV 消人聲 <code>karaoke</code></span>
+                                <span class="preset-pill">柔和低通濾波 <code>lowpass</code></span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="block" id="commands">
+            <div class="wrap">
+                <div class="sec-head reveal">
+                    <div class="sec-no">03</div>
+                    <h2>完整<em>斜線指令</em></h2>
+                    <p>共 23 個公開斜線指令與 2 個常用短別名，依分類篩選快速查閱用法與參數。</p>
+                </div>
+                <div class="cmd-tabs reveal" role="tablist" aria-label="指令分類篩選">
+                    <button class="cmd-tab active" type="button" onclick="filterCmds('all', this)">全部 (23)</button>
+                    <button class="cmd-tab" type="button" onclick="filterCmds('playback', this)">播放控制 (8)</button>
+                    <button class="cmd-tab" type="button" onclick="filterCmds('queue', this)">隊列與歌詞 (7)</button>
+                    <button class="cmd-tab" type="button" onclick="filterCmds('audio', this)">音效與設定 (6)</button>
+                    <button class="cmd-tab" type="button" onclick="filterCmds('social', this)">排行與會員 (2)</button>
+                </div>
+                <div class="cmd-grid reveal">
+                    <div class="cmd-card" data-cat="playback">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/play &lt;search&gt;</span>
+                        </div>
+                        <p class="cmd-desc">點播單曲、專輯或歌單。支援 YouTube、Spotify、Apple
+                            Music、KKBOX、StreetVoice、Bilibili、SoundCloud 網址與關鍵字即時自動補全搜尋。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="playback">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/nowplaying</span>
+                            <span class="cmd-badges"><span class="cmd-alias">/np</span></span>
+                        </div>
+                        <p class="cmd-desc">查詢目前曲目的播放進度條、點播者、長度與剩餘隊列數，並附帶一鍵「刷新進度」按鈕可手動重整。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="playback">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/pause</span>
+                        </div>
+                        <p class="cmd-desc">暫停目前播放，並同步更新 Discord 語音頻道狀態列為暫停中。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="playback">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/resume</span>
+                        </div>
+                        <p class="cmd-desc">繼續播放先前暫停的曲目，恢復原本進度與面板狀態。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="playback">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/previous</span>
+                        </div>
+                        <p class="cmd-desc">回到並重新播放上一首已播放過的曲目。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="playback">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/skip</span>
+                        </div>
+                        <p class="cmd-desc">跳過目前曲目；一般聽眾採過半人數投票切歌，原點播者、DJ 與管理員可直接強制跳過。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="playback">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/seek &lt;timestamp&gt;</span>
+                        </div>
+                        <p class="cmd-desc">精準跳轉至目前曲目的指定時間點，支援 <code>1:30</code> 格式或純秒數（如 <code>90</code>）。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="playback">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/stop</span>
+                        </div>
+                        <p class="cmd-desc">立即停止播放、清空所有待播佇列並離開語音頻道。</p>
+                    </div>
+
+                    <div class="cmd-card" data-cat="queue">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/queue</span>
+                        </div>
+                        <p class="cmd-desc">以可翻頁卡片檢視目前待播佇列、每首曲目編號、點播者與隊列總時長。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="queue">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/skipto &lt;index&gt;</span>
+                        </div>
+                        <p class="cmd-desc">直接跳轉播放佇列中的第 <code>index</code> 首曲目（從 1 開始計算）。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="queue">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/remove &lt;index&gt;</span>
+                        </div>
+                        <p class="cmd-desc">從待播佇列中移除指定編號的曲目，不影響目前正在播放的歌曲。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="queue">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/shuffle</span>
+                        </div>
+                        <p class="cmd-desc">將目前待播佇列中的所有曲目順序隨機洗牌打亂。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="queue">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/clear</span>
+                        </div>
+                        <p class="cmd-desc">一鍵清空待播佇列內的所有後續曲目（會保留目前正在播放的曲目）。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="queue">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/loop &lt;mode&gt;</span>
+                        </div>
+                        <p class="cmd-desc">設定循環模式：可選 <code>關閉 (off)</code>、<code>單曲循環 (single)</code> 或
+                            <code>隊列循環 (queue)</code>。
+                        </p>
+                    </div>
+                    <div class="cmd-card" data-cat="queue">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/lyrics [query] [artist]</span>
+                        </div>
+                        <p class="cmd-desc">自動查詢目前正在播放歌曲的完整歌詞，亦可自訂歌名與歌手關鍵字搜尋。</p>
+                    </div>
+
+                    <div class="cmd-card" data-cat="audio">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/volume &lt;level&gt;</span>
+                        </div>
+                        <p class="cmd-desc">即時調整播放音量百分比（範圍 <code>1</code> – <code>200</code>），設定會保存於本伺服器狀態。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="audio">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/equalizer &lt;preset&gt;</span>
+                            <span class="cmd-badges"><span class="cmd-badge vip">VIP</span></span>
+                        </div>
+                        <p class="cmd-desc">
+                            切換等化器預設：<code>關閉 (flat)</code>、<code>重低音 (bass)</code>、<code>人聲 (vocal)</code>、<code>高音 (treble)</code>。
+                        </p>
+                    </div>
+                    <div class="cmd-card" data-cat="audio">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/filter &lt;preset&gt;</span>
+                            <span class="cmd-badges"><span class="cmd-badge vip">VIP</span></span>
+                        </div>
+                        <p class="cmd-desc">
+                            套用音效濾鏡：<code>關閉</code>、<code>Nightcore</code>、<code>8D 環繞</code>、<code>Vaporwave</code>、<code>KTV 消人聲</code>、<code>柔和低通</code>。
+                        </p>
+                    </div>
+                    <div class="cmd-card" data-cat="audio">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/autoleave [mode]</span>
+                            <span class="cmd-badges"><span class="cmd-badge vip">VIP</span></span>
+                        </div>
+                        <p class="cmd-desc">切換語音無人自動離線開關（<code>on</code> / <code>off</code>，留空即切換）；關閉後即進入 24/7
+                            全天候常駐掛台模式。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="audio">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/djrole [role]</span>
+                            <span class="cmd-badges"><span class="cmd-badge free">admin</span></span>
+                        </div>
+                        <p class="cmd-desc">設定伺服器專屬的 DJ 控制身分組（防亂按切歌／調音量），留空不選身分組即可關閉 DJ 限制模式。</p>
+                    </div>
+                    <div class="cmd-card" data-cat="audio">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/language &lt;lang&gt;</span>
+                            <span class="cmd-badges"><span class="cmd-alias">/lg</span></span>
+                        </div>
+                        <p class="cmd-desc">切換伺服器面板與回覆語言：支援<code>繁體中文</code>、<code>簡體中文</code>、<code>English (US)</code>
+                            與 <code>日本語</code>。</p>
+                    </div>
+
+                    <div class="cmd-card" data-cat="social">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/top [scope]</span>
+                        </div>
+                        <p class="cmd-desc">查看熱門音樂排行榜，可選<code>本群本月</code>、<code>本群全時段</code>或<code>全球本月</code>熱門點播清單。
+                        </p>
+                    </div>
+                    <div class="cmd-card" data-cat="social">
+                        <div class="cmd-top">
+                            <span class="cmd-name">/premium [action]</span>
+                        </div>
+                        <p class="cmd-desc">查看個人與本伺服器的 Patreon VIP 資格（<code>Status</code>），或執行 <code>Activate</code> /
+                            <code>Deactivate</code> 綁定與釋放全伺服器 VIP 名額。
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="block" id="plans">
+            <div class="wrap">
+                <div class="sec-head reveal">
+                    <div class="sec-no">04</div>
+                    <h2>免費開箱，<em>贊助升級</em></h2>
+                    <p>核心聽歌與防亂按功能全部免費開放；贊助 Patreon VIP 採用「一人購買、全伺服器共享」機制。</p>
+                </div>
+                <div class="plans-grid">
+                    <div class="plan-card reveal">
+                        <div>
+                            <div class="plan-head">
+                                <h3>Free</h3>
+                                <span class="cmd-badge free">開箱即用</span>
+                            </div>
+                            <p class="plan-sub">無廣告、免金鑰，保留最純粹完整的日常聽歌體驗。</p>
+                            <ul class="plan-list">
+                                <li><i class="fas fa-check"></i><span>7 大主流平台解析與關鍵字即時補全搜尋</span></li>
+                                <li><i class="fas fa-check"></i><span>優先播放官方錄音室版本 ＋ 自動跳過 MV 冗長片頭</span></li>
+                                <li><i class="fas fa-check"></i><span>全動態互動面板、<code>/nowplaying</code> 進度條與即時歌詞</span>
+                                </li>
+                                <li><i class="fas fa-check"></i><span>免費 <code>/djrole</code> 權限保護、投票切歌、語音狀態列與
+                                        <code>/top</code> 排行</span></li>
+                                <li><i class="fas fa-check"></i><span>四國語系切換與每次最多 100 首佇列點播上限</span></li>
+                            </ul>
+                        </div>
+                        <button type="button" class="btn" onclick="openModal('inviteModal')"><i
+                                class="fas fa-plus"></i>立即邀請使用</button>
+                    </div>
+                    <div class="plan-card vip reveal d1">
+                        <div>
+                            <div class="plan-head">
+                                <h3>VIP</h3>
+                                <span class="cmd-badge vip">1 人可綁定 3 個伺服器</span>
+                            </div>
+                            <p class="plan-sub">只要在群內執行 <code>/premium action:Activate</code>，該群所有成員免付費即可共同使用全部進階特權。</p>
+                            <ul class="plan-list">
+                                <li><i class="fas fa-crown"></i><span><strong>全伺服器共享</strong>：單一贊助者最多綁定 3
+                                        個伺服器，名額可隨時釋放更換</span></li>
+                                <li><i class="fas fa-crown"></i><span><strong>24/7 全天候常駐掛台</strong>（透過
+                                        <code>/autoleave</code> 關閉無人自動離線）</span></li>
+                                <li><i class="fas fa-crown"></i><span><strong>等化器調整</strong>（<code>/equalizer</code>：重低音
+                                        / 人聲 / 高音）</span></li>
+                                <li><i class="fas fa-crown"></i><span><strong>6
+                                            種音效濾鏡</strong>（<code>/filter</code>：Nightcore / 8D / Vaporwave / 消人聲 /
+                                        低通）</span></li>
+                                <li><i class="fas fa-crown"></i><span><strong>點播佇列上限翻倍至 200 首</strong> ＋
+                                        支援多語音頻道分身機器人開播</span></li>
+                            </ul>
+                        </div>
+                        <a class="btn btn-orange" href="https://donate.bybaoge.com" target="_blank"
+                            rel="noopener noreferrer"><i class="fas fa-heart"></i>前往贊助解鎖 VIP</a>
                     </div>
                 </div>
             </div>
@@ -1877,8 +2561,8 @@
                 <div class="host-copy reveal">
                     <span class="label mono">Self-Hosting</span>
                     <h2>自己的機器人，<br>自己的<em>節奏</em>。</h2>
-                    <p>專案完全開源。有長期播放需求時，建議參考 GitHub 教學自行部署，獲得獨立的頻寬與運算資源。</p>
-                    <div class="note"><i class="fas fa-circle-info"></i><span>官方主機架設在台灣，跨國連線時可能因物理距離產生延遲卡頓。</span></div>
+                    <p>專案完全開源，支援 Docker 與 Windows 一鍵啟動，有長期需求可參考 GitHub 教學自行架設。</p>
+                    <div class="note"><i class="fas fa-circle-info"></i><span>對老子還開源</span></div>
                     <a class="btn" href="https://github.com/baooooge/baoge-music" target="_blank"
                         rel="noopener noreferrer"><i class="fab fa-github"></i>查看完整教學<i
                             class="fas fa-arrow-up-right-from-square" style="font-size:.75rem"></i></a>
@@ -1902,20 +2586,31 @@
         <section class="block" id="nodes">
             <div class="wrap">
                 <div class="sec-head reveal">
-                    <div class="sec-no">02</div>
+                    <div class="sec-no">05</div>
                     <h2>領一張<em>入場券</em></h2>
-                    <p>官方實例架設於台灣，隨時邀請加入伺服器即刻開播。</p>
+                    <p>官方實例架設於台灣，主機免費即邀即播；需要同伺服器多語音頻道同時播放時，可一併邀請二號分機。</p>
                 </div>
                 <div class="tickets">
                     <div class="ticket reveal">
                         <div class="t-main">
                             <div class="no">No.1</div>
-                            <h3>BaoGe Music (1)</h3>
-                            <p><span class="live"></span>運作中 · 台灣 (TW)</p>
+                            <h3>BaoGe Music</h3>
+                            <p><span class="live"></span>運作中</p>
                         </div>
                         <div class="t-stub"><a class="btn btn-orange btn-sm"
                                 href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=36785152&integration_type=0&scope=bot%20applications.commands"
                                 target="_blank" rel="noopener noreferrer">邀請</a></div>
+                    </div>
+                    <div class="ticket reveal d1">
+                        <div class="t-main">
+                            <div class="no">No.2</div>
+                            <h3>BaoGe Music (1) <span class="cmd-badge vip"
+                                    style="vertical-align:middle; margin-left:6px;">分機</span></h3>
+                            <p><span class="live"></span>運作中</p>
+                        </div>
+                        <div class="t-stub"><a class="btn btn-orange btn-sm"
+                                href="https://discord.com/oauth2/authorize?client_id=1580177148680081559&permissions=8&integration_type=0&scope=bot"
+                                target="_blank" rel="noopener noreferrer">邀請分機</a></div>
                     </div>
                 </div>
             </div>
@@ -1924,33 +2619,46 @@
         <section class="block" id="faq">
             <div class="wrap">
                 <div class="sec-head reveal">
-                    <div class="sec-no">03</div>
+                    <div class="sec-no">06</div>
                     <h2>常見<em>問題</em></h2>
                 </div>
                 <div class="faq reveal">
                     <details>
-                        <summary>自架需要申請 YouTube 或 Spotify 的 API Key 嗎？<i class="fas fa-plus"></i></summary>
-                        <p>完全不需要。專案採用無金鑰爬蟲與動態解析機制，不需繁瑣的金鑰設定或費用即可運作。</p>
+                        <summary>自架需要申請 API Key 嗎？<i class="fas fa-plus"></i></summary>
+                        <p>完全不需要。開箱即可直接使用，不需繁瑣的金鑰設定或額外申請費用。</p>
                     </details>
                     <details>
                         <summary>機器人重啟或維護時，播放清單與進度會遺失嗎？<i class="fas fa-plus"></i></summary>
-                        <p>不會。系統內建狀態快照持久化機制，伺服器重啟或更新時自動凍結進度、音量、等化器與待播隊列，重啟完畢後自動重新進房並接續播放。</p>
+                        <p>不會。機器人維護或更新重啟時會自動保存播放進度、音量、等化器、音效濾鏡與待播隊列，重啟後自動回到頻道接續播放。</p>
                     </details>
                     <details>
                         <summary>遇到開頭有廢話、長對白或口播廣告的歌曲怎麼辦？<i class="fas fa-plus"></i></summary>
-                        <p>內建 SponsorBlock 智慧前奏跳轉，自動過濾非音樂性質的開頭前置段落，一秒直奔核心歌曲。</p>
+                        <p>機器人會自動略過 MV 前後非音樂性質的對白與冗長片頭，直接進入歌曲主旋律。</p>
                     </details>
                     <details>
                         <summary>播放清單結束後會停止嗎？<i class="fas fa-plus"></i></summary>
-                        <p>不會。清單播完後會自動無縫銜接官方演算法推薦曲目，亦可使用 /autoleave 指令自由切換 24/7 常駐掛台模式。</p>
+                        <p>不會。清單播完後會自動無縫銜接推薦曲目；Patreon VIP 伺服器還可使用 /autoleave 指令切換 24/7 常駐掛台模式。</p>
+                    </details>
+                    <details>
+                        <summary>一人贊助 Patreon VIP，伺服器裡的其他成員也能使用嗎？<i class="fas fa-plus"></i></summary>
+                        <p>可以。每位贊助者最多可在 3 個伺服器透過 /premium action:Activate 啟用全伺服器 VIP，綁定後全群成員皆可直接使用 24/7 掛台、等化器、音效濾鏡與 200
+                            首隊列上限。</p>
+                    </details>
+                    <details>
+                        <summary>DJ 身分組需要付費嗎？<i class="fas fa-plus"></i></summary>
+                        <p>完全免費。擁有「管理伺服器」權限的管理員隨時可使用 /djrole 指定 DJ 身分組，保護播放控制與音量不被隨意修改。</p>
+                    </details>
+                    <details>
+                        <summary>同一個伺服器想在多個語音頻道同時播放音樂怎麼辦？<i class="fas fa-plus"></i></summary>
+                        <p>只要將二號分機（BaoGe Music (1)）一併邀請進伺服器，VIP 伺服器即可在不同語音頻道同時獨立播歌。</p>
                     </details>
                     <details>
                         <summary>為什麼建議自行部署？<i class="fas fa-plus"></i></summary>
-                        <p>官方主機架設在台灣，跨國連線時可能因物理距離產生延遲卡頓。自行部署可享有專屬頻寬、獨立運算資源與熱重載彈性。</p>
+                        <p>官方主機架設在台灣，跨國連線可能因距離產生延遲；自行部署可享有獨立資源與專屬設定。</p>
                     </details>
                     <details>
                         <summary>支援哪些語言？<i class="fas fa-plus"></i></summary>
-                        <p>支援繁體中文、簡體中文、英文與日文，會依伺服器設定自動切換語言，亦可透過 /language 指令手動指定。</p>
+                        <p>支援繁體中文、簡體中文、英文與日文，會依伺服器設定自動切換語言，亦可透過 /language（或 /lg）指令手動指定。</p>
                     </details>
                 </div>
             </div>
@@ -1959,14 +2667,12 @@
         <section class="cta">
             <div class="wrap">
                 <h2 class="reveal">現在，<em>開播</em>吧。</h2>
-                <p class="reveal d1">把 BaoGe Music Bot 加入你的伺服器，一分鐘內開始播放。</p>
+                <p class="reveal d1">把 BaoGe Music 加入你的伺服器，一分鐘內開始播放。</p>
                 <div class="hero-cta reveal d2">
-                    <a class="btn"
-                        href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=36785152&integration_type=0&scope=bot%20applications.commands"
-                        target="_blank" rel="noopener noreferrer"><i class="fas fa-plus"></i>邀請機器人</a>
+                    <button type="button" class="btn" onclick="openModal('inviteModal')"><i
+                            class="fas fa-plus"></i>邀請機器人</button>
                     <a class="btn" href="https://donate.bybaoge.com" target="_blank" rel="noopener noreferrer"><i
                             class="fas fa-heart"></i>贊助與支持</a>
-                    <a class="btn" href="https://bybaoge.com">返回站點總入口</a>
                 </div>
             </div>
         </section>
@@ -1974,16 +2680,44 @@
 
     <footer>
         <div class="wrap">
-            <span>© 2026 BaoGe</span>
+            <span>© <a href="https://bybaoge.com" style="text-decoration:none;">BaoGe</a></span>
             <div class="foot-links">
                 <a href="#terms" onclick="openModal('termsModal')">服務條款 (Terms of Service)</a>
                 <a href="#privacy" onclick="openModal('privacyModal')">隱私權政策 (Privacy Policy)</a>
                 <a href="https://github.com/baooooge/baoge-music" target="_blank" rel="noopener noreferrer">GitHub</a>
                 <a href="https://donate.bybaoge.com" target="_blank" rel="noopener noreferrer">贊助與支持</a>
-                <a href="https://bybaoge.com">站點總入口</a>
             </div>
         </div>
     </footer>
+
+    <div class="overlay" id="inviteModal">
+        <div class="modal">
+            <button class="icon-btn x" onclick="closeModal('inviteModal')" aria-label="Close"><i
+                    class="fas fa-xmark"></i></button>
+            <h3>選擇要邀請的機器人</h3>
+            <p>主機免費即邀即播；若同一個伺服器需要在多個語音頻道同時播放，可一併邀請二號分機。</p>
+            <div class="invite-list">
+                <div class="invite-item">
+                    <div class="invite-info">
+                        <h4>BaoGe Music <span class="cmd-badge free">主機</span></h4>
+                        <p><span class="live"></span>運作中 · 台灣 (TW)</p>
+                    </div>
+                    <a class="btn btn-orange btn-sm"
+                        href="https://discord.com/oauth2/authorize?client_id=1553986065008824350&permissions=36785152&integration_type=0&scope=bot%20applications.commands"
+                        target="_blank" rel="noopener noreferrer">邀請主機</a>
+                </div>
+                <div class="invite-item">
+                    <div class="invite-info">
+                        <h4>BaoGe Music (1) <span class="cmd-badge vip">分機</span></h4>
+                        <p><span class="live"></span>運作中 · 多頻道同時開播</p>
+                    </div>
+                    <a class="btn btn-sm"
+                        href="https://discord.com/oauth2/authorize?client_id=1580177148680081559&permissions=8&integration_type=0&scope=bot"
+                        target="_blank" rel="noopener noreferrer">邀請分機</a>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <div class="overlay" id="termsModal">
         <div class="modal modal-lg">
@@ -1992,7 +2726,7 @@
             <h3>服務條款 (Terms of Service)</h3>
             <p class="mono" style="font-size:0.75rem; color:var(--ink-3);">最後更新日期：2026 年 10 月 11 日</p>
             <div class="modal-body">
-                <p>歡迎使用 BaoGe Music Bot（以下簡稱「本服務」）。當您將本機器人加入您的 Discord 伺服器或調用相關指令時，即代表您完全理解並無條件同意本條款之全部內容：</p>
+                <p>歡迎使用 BaoGe Music（以下簡稱「本服務」）。當您將本機器人加入您的 Discord 伺服器或調用相關指令時，即代表您完全理解並無條件同意本條款之全部內容：</p>
 
                 <h4>1. 服務形式與「依現狀提供」免責</h4>
                 <p>本服務係以「現狀（As-Is）」及「可用性（As-Available）」為基礎提供之開源應用程式。開發者（BaoGe）不對服務之穩定性、即時性、無中斷、零錯誤或對特定用途之適用性提供任何明示或暗示之保證。本服務高度依賴第三方來源平台（如
@@ -2034,14 +2768,16 @@
             <h3>隱私權政策 (Privacy Policy)</h3>
             <p class="mono" style="font-size:0.75rem; color:var(--ink-3);">最後更新日期：2026 年 10 月 11 日</p>
             <div class="modal-body">
-                <p>BaoGe Music Bot 極度重視您的隱私權。本政策說明本機器人在運作時如何處理資料：</p>
+                <p>BaoGe Music 極度重視您的隱私權。本政策說明本機器人在運作時如何處理資料：</p>
 
                 <h4>1. 資料收集範圍</h4>
                 <p>本服務秉持最小化資料原則，僅在記憶體中處理維持功能所必需之技術資訊：</p>
                 <ul>
                     <li><strong>點播與佇列資訊</strong>：為在頻道中顯示播放進度與待播清單，系統會於記憶體暫存點播者之 Discord 使用者 ID、暱稱、歌曲網址與曲目標題。</li>
-                    <li><strong>伺服器設定與點播排行</strong>：本地持久層僅儲存該伺服器所設定之語言、預設音量、自動續播偏好，以及用於 <code>/top</code> 排行榜的曲目播放次數紀錄（包含曲目標題、連結與點播者 ID）。</li>
-                    <li><strong>串流轉碼緩衝</strong>：部分需要自訂標頭之來源串流會經由內部 <code>AudioBridge</code> 進行暫時性轉碼快取（設定上限循環自動淘汰），不對外提供下載或散佈。</li>
+                    <li><strong>伺服器設定與點播排行</strong>：本地持久層僅儲存該伺服器所設定之語言、預設音量、自動續播偏好，以及用於 <code>/top</code>
+                        排行榜的曲目播放次數紀錄（包含曲目標題、連結與點播者 ID）。</li>
+                    <li><strong>串流轉碼緩衝</strong>：部分需要自訂標頭之來源串流會經由內部 <code>AudioBridge</code>
+                        進行暫時性轉碼快取（設定上限循環自動淘汰），不對外提供下載或散佈。</li>
                     <li><strong>資格與權益驗證</strong>：在調用播放或進階功能時，系統僅即時查詢該使用者是否在官方支援伺服器名單或 Patreon
                         贊助名單中，查詢結果僅於記憶體短期快取，絕不建立持久化個人個資庫。</li>
                 </ul>
@@ -2062,20 +2798,6 @@
     </div>
 
     <script>
-        function currentTheme() {
-            return document.documentElement.getAttribute('data-theme') || 'dark';
-        }
-        function syncIcon() {
-            document.getElementById('themeIcon').className = currentTheme() === 'dark' ? 'fas fa-sun' : 'fas fa-moon';
-        }
-        function toggleTheme() {
-            const next = currentTheme() === 'dark' ? 'light' : 'dark';
-            document.documentElement.setAttribute('data-theme', next);
-            localStorage.setItem('theme', next);
-            syncIcon();
-        }
-        syncIcon();
-
         const menuBtn = document.getElementById('menuBtn');
         const navLinks = document.getElementById('navLinks');
         const menuIcon = document.getElementById('menuIcon');
@@ -2108,6 +2830,7 @@
 
         document.addEventListener('keydown', e => {
             if (e.key === 'Escape') {
+                closeModal('inviteModal');
                 closeModal('termsModal');
                 closeModal('privacyModal');
             }
@@ -2118,6 +2841,15 @@
             if (hash === '#terms') openModal('termsModal');
             if (hash === '#privacy') openModal('privacyModal');
         });
+
+        function filterCmds(cat, btn) {
+            document.querySelectorAll('.cmd-tab').forEach(t => t.classList.remove('active'));
+            if (btn) btn.classList.add('active');
+            document.querySelectorAll('.cmd-card[data-cat]').forEach(card => {
+                const show = cat === 'all' || card.getAttribute('data-cat') === cat;
+                card.classList.toggle('is-hidden', !show);
+            });
+        }
 
         function copyCmd() {
             const text = document.getElementById('cmdCode').innerText.replace(/^\$ /gm, '');

@@ -10,6 +10,44 @@ import wavelink
 
 logger = logging.getLogger("baoge.wavelink")
 
+
+def _patch_wavelink_ws_closed_payload() -> None:
+    if wavelink is None:
+        return
+    try:
+        from wavelink import enums as _wl_enums, payloads as _wl_payloads
+    except Exception:
+        return
+    cls = getattr(_wl_payloads, "WebsocketClosedEventPayload", None)
+    if cls is None or getattr(cls, "_baoge_safe_code_patched", False):
+        return
+    _orig_init = cls.__init__
+
+    def _safe_init(self, player, code: int, reason: str, by_remote: bool) -> None:
+        try:
+            _orig_init(self, player, code, reason, by_remote)
+            self.raw_code = code
+        except ValueError:
+            self.player = player
+            try:
+                self.code = _wl_enums.DiscordVoiceCloseType.DISCONNECTED
+            except Exception:
+                self.code = code
+            self.raw_code = code
+            self.reason = reason
+            self.by_remote = by_remote
+            logger.warning(
+                "Mapped unknown Discord voice close code %s to DISCONNECTED (reason=%s)",
+                code,
+                reason,
+            )
+
+    cls.__init__ = _safe_init
+    cls._baoge_safe_code_patched = True
+
+
+_patch_wavelink_ws_closed_payload()
+
 if wavelink is not None:
     class SafeWavelinkPlayer(wavelink.Player):
         @classmethod
