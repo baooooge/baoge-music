@@ -34,6 +34,10 @@ lavalink:
     opusEncodingQuality: 10
     resamplingQuality: HIGH
     trackStuckThresholdMs: 15000
+    timeouts:
+      connectTimeoutMs: 10000
+      connectionRequestTimeoutMs: 10000
+      socketTimeoutMs: 15000
     useSeekGhosting: true
     playerUpdateInterval: 5
     youtubeSearchEnabled: true

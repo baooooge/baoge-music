@@ -2580,7 +2580,7 @@ class GuildPlayer:
                                 used_bridge = True
                                 bridge_src_prefix = src_prefix
                                 bridge_proxy_val = (yt_proxy if (yt_proxy and is_yt_raw) else None)
-                            elif src_prefix == "bili":
+                            elif src_prefix in ("bili", "sv", "sc", "stream"):
                                 cache_k = self.resolver._normalize_stream_cache_key(sq)
                                 async with self.resolver._cache_lock:
                                     self.resolver._stream_cache.pop(cache_k, None)
@@ -3018,6 +3018,25 @@ class GuildPlayer:
 
                     resolved = await self._resolve_lavalink_playable(next_item)
                     if not resolved:
+                        logging.getLogger("discord.player").warning(
+                            "Failed to resolve playable for %s in guild %s",
+                            next_item.get("title"),
+                            self.guild_id,
+                        )
+                        if self.text_channel and not next_item.get("_is_autoplay"):
+                            try:
+                                guild_obj = getattr(self.text_channel, "guild", None) or (self.bot.get_guild(self.guild_id) if hasattr(self.bot, "get_guild") else None)
+                                loc = self.bot.get_guild_locale(guild_obj) if hasattr(self.bot, "get_guild_locale") else "zh_TW"
+                                fail_title = str(next_item.get("title") or next_item.get("search_query") or "Unknown")[:120]
+                                fail_msgs = {
+                                    "zh_TW": f"⚠️ 無法載入《{fail_title}》，已略過。",
+                                    "zh_CN": f"⚠️ 无法加载《{fail_title}》，已跳过。",
+                                    "ja_JP": f"⚠️ 「{fail_title}」を読み込めなかったためスキップしました。",
+                                    "en_US": f"⚠️ Failed to load **{fail_title}**; skipped.",
+                                }
+                                await self.text_channel.send(fail_msgs.get(loc, fail_msgs["en_US"]))
+                            except Exception:
+                                pass
                         self._consecutive_lavalink_failures = getattr(self, "_consecutive_lavalink_failures", 0) + 1
                         self.current = None
                         self.current_meta = None
