@@ -856,7 +856,8 @@ class UniversalResolver:
 
         try:
             res = []
-            bili_m = re.search(r"https?://[^\s]+", query)
+            url_m = re.search(r"https?://[^\s]+", query)
+            matched_url = url_m.group(0).rstrip("，。！？、）】」』>\"'") if url_m else ""
             if _url_host_matches(query, ("streetvoice.com",)):
                 res = await self._resolve_streetvoice(query)
             elif _url_host_matches(query, ("kkbox.com",)):
@@ -866,9 +867,13 @@ class UniversalResolver:
             elif _url_host_matches(query, ("music.apple.com",)):
                 res = await self._resolve_apple_music(query)
             elif _url_host_matches(query, ("bilibili.com", "b23.tv")) or (
-                bili_m and _url_host_matches(bili_m.group(0), ("bilibili.com", "b23.tv"))
+                matched_url and _url_host_matches(matched_url, ("bilibili.com", "b23.tv"))
             ):
                 res = await self._resolve_bilibili(query)
+            elif _url_host_matches(query, ("soundcloud.com", "on.soundcloud.com")) or (
+                matched_url and _url_host_matches(matched_url, ("soundcloud.com", "on.soundcloud.com"))
+            ):
+                res = await self._resolve_soundcloud(query)
             else:
                 res = await self._resolve_raw_search(query, preload_stream=preload_stream)
 
@@ -2117,7 +2122,7 @@ class UniversalResolver:
         target_url = url.strip()
         url_match = re.search(r"https?://[^\s]+", target_url)
         if url_match:
-            target_url = url_match.group(0)
+            target_url = url_match.group(0).rstrip("，。！？、）】」』>\"'")
 
         if _url_host_matches(target_url, ("b23.tv",)) and await self._is_safe_public_url(target_url):
             try:
@@ -2151,6 +2156,100 @@ class UniversalResolver:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         }
 
+        def _parse_bili_video_data(video_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+            if not isinstance(video_data, dict) or not video_data:
+                return []
+            bvid_resolved = video_data.get("bvid") or bvid or ""
+            owner_name = ((video_data.get("owner") or {}).get("name") or "").strip() or "Bilibili"
+            v_title = (video_data.get("title") or "").strip()
+
+            ugc_season = video_data.get("ugc_season") or {}
+            if ugc_season and "sections" in ugc_season:
+                all_eps = []
+                for sec in (ugc_season.get("sections") or []):
+                    for ep in (sec.get("episodes") or []):
+                        ep_bvid = ep.get("bvid") or bvid_resolved
+                        ep_title = (ep.get("title") or v_title or "").strip()
+                        if not ep_title:
+                            continue
+                        ep_url = f"https://www.bilibili.com/video/{ep_bvid}/"
+                        ep_arc = ep.get("arc") or {}
+                        all_eps.append({
+                            "title": ep_title,
+                            "search_query": ep_url,
+                            "id": ep_bvid,
+                            "duration": int(ep_arc.get("duration") or 0),
+                            "uploader": owner_name,
+                            "thumbnail": ep_arc.get("pic") or video_data.get("pic") or "",
+                            "webpage_url": ep_url
+                        })
+                if all_eps:
+                    target_idx = next((i for i, item in enumerate(all_eps) if item["id"] == bvid_resolved), 0)
+                    ordered_eps = all_eps[target_idx:] + all_eps[:target_idx]
+                    return ordered_eps[:100]
+
+            pages = video_data.get("pages") or []
+            if len(pages) > 1 and bvid_resolved:
+                all_pages = []
+                for p in pages:
+                    p_num = p.get("page", 1)
+                    p_title = (p.get("part") or (f"{v_title} P{p_num}" if v_title else "")).strip()
+                    if not p_title:
+                        continue
+                    p_url = f"https://www.bilibili.com/video/{bvid_resolved}/?p={p_num}"
+                    all_pages.append({
+                        "title": p_title,
+                        "search_query": p_url,
+                        "id": f"{bvid_resolved}_p{p_num}",
+                        "duration": int(p.get("duration") or 0),
+                        "uploader": owner_name,
+                        "thumbnail": video_data.get("pic") or "",
+                        "webpage_url": p_url,
+                        "_p_num": p_num
+                    })
+                if all_pages:
+                    target_p = int(p_match.group(1)) if p_match else 1
+                    target_idx = next((i for i, item in enumerate(all_pages) if item.get("_p_num") == target_p), 0)
+                    ordered_pages = all_pages[target_idx:] + all_pages[:target_idx]
+                    for item in ordered_pages:
+                        item.pop("_p_num", None)
+                    return ordered_pages[:100]
+
+            if not v_title:
+                return []
+            return [{
+                "title": v_title,
+                "search_query": video_page_url,
+                "id": bvid_resolved or None,
+                "duration": int(video_data.get("duration") or 0),
+                "uploader": owner_name,
+                "thumbnail": video_data.get("pic") or "",
+                "webpage_url": video_page_url
+            }]
+
+        if bvid and bvid.startswith("BV"):
+            try:
+                session = await self.get_session()
+                api_hdrs = {
+                    "User-Agent": headers["User-Agent"],
+                    "Referer": "https://www.bilibili.com/",
+                    "Accept": "application/json, text/plain, */*",
+                }
+                async with session.get(
+                    "https://api.bilibili.com/x/web-interface/view",
+                    params={"bvid": bvid},
+                    headers=api_hdrs,
+                    timeout=aiohttp.ClientTimeout(total=5.0),
+                ) as resp:
+                    if resp.status == 200:
+                        payload = await resp.json(content_type=None)
+                        if isinstance(payload, dict) and payload.get("code") == 0:
+                            parsed = _parse_bili_video_data(payload.get("data") or {})
+                            if parsed:
+                                return parsed
+            except Exception:
+                pass
+
         html = ""
         try:
             status, raw, _ = await self._safe_get_raw(video_page_url, headers=headers, timeout=8.0)
@@ -2168,69 +2267,9 @@ class UniversalResolver:
                 try:
                     brace_idx = m.end() - 1
                     state, _ = json.JSONDecoder().raw_decode(html, brace_idx)
-                    video_data = state.get("videoData") or {}
-                    bvid_resolved = video_data.get("bvid") or bvid or ""
-                    results = []
-
-                    ugc_season = video_data.get("ugc_season") or {}
-                    if ugc_season and "sections" in ugc_season:
-                        all_eps = []
-                        owner_name = (video_data.get("owner") or {}).get("name", "Bilibili")
-                        for sec in (ugc_season.get("sections") or []):
-                            for ep in (sec.get("episodes") or []):
-                                ep_bvid = ep.get("bvid") or bvid_resolved
-                                ep_title = ep.get("title") or video_data.get("title") or "Bilibili Track"
-                                ep_url = f"https://www.bilibili.com/video/{ep_bvid}/"
-                                ep_arc = ep.get("arc") or {}
-                                all_eps.append({
-                                    "title": ep_title,
-                                    "search_query": ep_url,
-                                    "id": ep_bvid,
-                                    "duration": int(ep_arc.get("duration") or 0),
-                                    "uploader": owner_name,
-                                    "thumbnail": ep_arc.get("pic") or video_data.get("pic") or "",
-                                    "webpage_url": ep_url
-                                })
-                        if all_eps:
-                            target_idx = next((i for i, item in enumerate(all_eps) if item["id"] == bvid_resolved), 0)
-                            ordered_eps = all_eps[target_idx:] + all_eps[:target_idx]
-                            return ordered_eps[:100]
-
-                    pages = video_data.get("pages") or []
-                    if len(pages) > 1 and bvid_resolved:
-                        all_pages = []
-                        for p in pages:
-                            p_num = p.get("page", 1)
-                            p_title = p.get("part") or f"{video_data.get('title')} P{p_num}"
-                            p_url = f"https://www.bilibili.com/video/{bvid_resolved}/?p={p_num}"
-                            all_pages.append({
-                                "title": p_title,
-                                "search_query": p_url,
-                                "id": f"{bvid_resolved}_p{p_num}",
-                                "duration": int(p.get("duration") or 0),
-                                "uploader": (video_data.get("owner") or {}).get("name", "Bilibili"),
-                                "thumbnail": video_data.get("pic") or "",
-                                "webpage_url": p_url,
-                                "_p_num": p_num
-                            })
-                        if all_pages:
-                            target_p = int(p_match.group(1)) if p_match else 1
-                            target_idx = next((i for i, item in enumerate(all_pages) if item.get("_p_num") == target_p), 0)
-                            ordered_pages = all_pages[target_idx:] + all_pages[:target_idx]
-                            for item in ordered_pages:
-                                item.pop("_p_num", None)
-                            return ordered_pages[:100]
-
-                    single_title = video_data.get("title") or "Bilibili Track"
-                    return [{
-                        "title": single_title,
-                        "search_query": video_page_url,
-                        "id": bvid_resolved or None,
-                        "duration": int(video_data.get("duration") or 0),
-                        "uploader": (video_data.get("owner") or {}).get("name", "Bilibili"),
-                        "thumbnail": video_data.get("pic") or "",
-                        "webpage_url": video_page_url
-                    }]
+                    parsed = _parse_bili_video_data(state.get("videoData") or {})
+                    if parsed:
+                        return parsed
                 except Exception:
                     pass
 
@@ -2239,25 +2278,27 @@ class UniversalResolver:
                 og_title = soup.find("meta", property="og:title")
                 if og_title and og_title.get("content"):
                     t_str = re.split(r"_(?:哔哩哔哩|嗶哩嗶哩|bilibili)", og_title["content"], maxsplit=1, flags=re.IGNORECASE)[0].strip()
-                    og_pic = soup.find("meta", property="og:image")
-                    pic_url = og_pic.get("content", "") if og_pic else ""
-                    author_meta = soup.find("meta", attrs={"name": "author"})
-                    u_name = author_meta.get("content", "Bilibili") if author_meta else "Bilibili"
-                    return [{
-                        "title": t_str,
-                        "search_query": video_page_url,
-                        "id": bvid,
-                        "duration": 0,
-                        "uploader": u_name,
-                        "thumbnail": pic_url,
-                        "webpage_url": video_page_url
-                    }]
+                    if t_str and t_str.lower() not in ("bilibili", "哔哩哔哩", "嗶哩嗶哩", "出错啦", "出錯啦"):
+                        og_pic = soup.find("meta", property="og:image")
+                        pic_url = og_pic.get("content", "") if og_pic else ""
+                        author_meta = soup.find("meta", attrs={"name": "author"})
+                        u_name = (author_meta.get("content") or "").strip() if author_meta else ""
+                        return [{
+                            "title": t_str,
+                            "search_query": video_page_url,
+                            "id": bvid,
+                            "duration": 0,
+                            "uploader": u_name or "Bilibili",
+                            "thumbnail": pic_url,
+                            "webpage_url": video_page_url
+                        }]
             except Exception:
                 pass
 
         loop = asyncio.get_running_loop()
         opts = dict(self.ydl_opts_meta)
         opts.pop("proxy", None)
+        opts["extract_flat"] = False
         opts["http_headers"] = {
             **self.headers,
             "Referer": "https://www.bilibili.com/",
@@ -2275,14 +2316,218 @@ class UniversalResolver:
                 )
             if info:
                 return [{
-                    "title": info.get("title", "Bilibili Track"),
+                    "title": (info.get("title") or "").strip() or "Bilibili Track",
                     "search_query": video_page_url,
                     "id": info.get("id") or bvid,
                     "duration": int(info.get("duration") or 0),
-                    "uploader": info.get("uploader", "Bilibili"),
+                    "uploader": (info.get("uploader") or "").strip() or "Bilibili",
                     "thumbnail": info.get("thumbnail") or "",
                     "webpage_url": video_page_url
                 }]
+        except Exception:
+            pass
+
+        return []
+
+    async def _resolve_soundcloud(self, url: str) -> List[Dict[str, Any]]:
+        target_url = url.strip()
+        url_match = re.search(r"https?://[^\s]+", target_url)
+        if url_match:
+            target_url = url_match.group(0).rstrip("，。！？、）】」』>\"'")
+
+        if _url_host_matches(target_url, ("on.soundcloud.com",)) and await self._is_safe_public_url(target_url):
+            try:
+                _, _, final_url = await self._safe_get_raw(
+                    target_url,
+                    headers={"User-Agent": self.headers["User-Agent"]},
+                    timeout=6.0,
+                )
+                if final_url and _url_host_matches(final_url, ("soundcloud.com", "on.soundcloud.com")):
+                    target_url = final_url
+            except Exception:
+                pass
+
+        try:
+            parsed_u = urllib.parse.urlparse(target_url)
+            host_low = (parsed_u.hostname or "").lower()
+            if host_low in ("m.soundcloud.com", "www.soundcloud.com"):
+                canonical_url = urllib.parse.urlunparse(parsed_u._replace(netloc="soundcloud.com"))
+            else:
+                canonical_url = target_url
+        except Exception:
+            canonical_url = target_url
+
+        def _clean_sc_title(raw_title: str, raw_author: str) -> str:
+            t = (raw_title or "").strip()
+            a = (raw_author or "").strip()
+            if t and a:
+                suffix = f" by {a}"
+                if t.lower().endswith(suffix.lower()):
+                    t = t[:-len(suffix)].strip()
+            return t
+
+        def _is_preview_only(info_obj: Dict[str, Any]) -> bool:
+            direct_u = str(info_obj.get("url") or "").lower()
+            if direct_u and "/preview/" in direct_u:
+                return True
+            fmts = info_obj.get("formats") or []
+            if fmts:
+                has_full = any("/preview/" not in str(f.get("url") or "").lower() for f in fmts if f.get("url"))
+                if not has_full:
+                    return True
+            return False
+
+        loop = asyncio.get_running_loop()
+        opts = copy.deepcopy(self.ydl_opts_meta)
+        opts.pop("proxy", None)
+        opts.pop("cookiefile", None)
+        opts["extract_flat"] = "in_playlist"
+        opts["playlistend"] = 100
+        try:
+            def _extract_sc():
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    return ydl.extract_info(canonical_url, download=False)
+
+            async with self._extract_semaphore:
+                info = await asyncio.wait_for(
+                    loop.run_in_executor(self.executor, _extract_sc),
+                    timeout=15.0,
+                )
+            if info:
+                entries = info.get("entries")
+                if entries is not None:
+                    results: List[Dict[str, Any]] = []
+                    for e in list(entries)[:100]:
+                        if not e:
+                            continue
+                        e_title = (e.get("title") or "").strip()
+                        if not e_title:
+                            continue
+                        e_uploader = (e.get("uploader") or e.get("channel") or "").strip()
+                        e_dur = int(e.get("duration") or 0)
+                        e_url = e.get("webpage_url") or e.get("url") or ""
+                        if isinstance(e_url, str) and e_url.startswith("http") and "/preview/" not in e_url.lower():
+                            e_sq = e_url
+                        else:
+                            e_sq = f"{e_title} {e_uploader}".strip()
+                        results.append({
+                            "title": e_title,
+                            "search_query": e_sq,
+                            "id": str(e.get("id")) if e.get("id") is not None else None,
+                            "duration": e_dur,
+                            "expected_duration": e_dur,
+                            "uploader": e_uploader or "SoundCloud",
+                            "thumbnail": e.get("thumbnail") or "",
+                            "webpage_url": e_url if (isinstance(e_url, str) and e_url.startswith("http")) else canonical_url,
+                            "track_name": e_title,
+                            "artist_name": e_uploader,
+                        })
+                    if results:
+                        return results
+                else:
+                    s_title = (info.get("title") or "").strip()
+                    s_uploader = (info.get("uploader") or info.get("channel") or "").strip()
+                    s_dur = int(info.get("duration") or 0)
+                    s_web = info.get("webpage_url") or canonical_url
+                    if s_title:
+                        preview_only = _is_preview_only(info)
+                        sq = f"{s_title} {s_uploader}".strip() if preview_only else s_web
+                        return [{
+                            "title": s_title,
+                            "search_query": sq,
+                            "id": str(info.get("id")) if info.get("id") is not None else None,
+                            "duration": s_dur,
+                            "expected_duration": s_dur,
+                            "uploader": s_uploader or "SoundCloud",
+                            "thumbnail": info.get("thumbnail") or "",
+                            "webpage_url": s_web,
+                            "track_name": s_title,
+                            "artist_name": s_uploader,
+                        }]
+        except Exception as e:
+            self._debug_log(f"SoundCloud yt-dlp resolve failed for {canonical_url}: {e}")
+
+        try:
+            session = await self.get_session()
+            async with session.get(
+                "https://soundcloud.com/oembed",
+                params={"format": "json", "url": canonical_url},
+                headers={"User-Agent": self.headers["User-Agent"]},
+                timeout=aiohttp.ClientTimeout(total=6.0),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, dict):
+                        raw_author = (data.get("author_name") or "").strip()
+                        title = _clean_sc_title(data.get("title") or "", raw_author)
+                        if title:
+                            return [{
+                                "title": title,
+                                "search_query": f"{title} {raw_author}".strip(),
+                                "id": None,
+                                "duration": 0,
+                                "uploader": raw_author or "SoundCloud",
+                                "thumbnail": data.get("thumbnail_url") or "",
+                                "webpage_url": canonical_url,
+                                "track_name": title,
+                                "artist_name": raw_author,
+                            }]
+        except Exception:
+            pass
+
+        try:
+            status, raw, _ = await self._safe_get_raw(
+                canonical_url,
+                headers={"User-Agent": self.headers["User-Agent"]},
+                timeout=6.0,
+            )
+            if status == 200 and raw:
+                html = gzip.decompress(raw).decode("utf-8", errors="ignore") if raw[:2] == b"\x1f\x8b" else raw.decode("utf-8", errors="ignore")
+                soup = await self._parse_html(html)
+                og_title = soup.find("meta", property="og:title")
+                if og_title and og_title.get("content"):
+                    raw_t = og_title["content"].strip()
+                    raw_t = re.sub(r"\s*\|\s*Listen online.*$", "", raw_t, flags=re.IGNORECASE).strip()
+                    if raw_t and raw_t.lower() not in ("soundcloud",):
+                        og_pic = soup.find("meta", property="og:image")
+                        artist_val = ""
+                        track_val = raw_t
+                        if " by " in raw_t:
+                            t_part, a_part = raw_t.rsplit(" by ", 1)
+                            if t_part.strip() and a_part.strip():
+                                track_val, artist_val = t_part.strip(), a_part.strip()
+                        return [{
+                            "title": track_val,
+                            "search_query": f"{track_val} {artist_val}".strip(),
+                            "id": None,
+                            "duration": 0,
+                            "uploader": artist_val or "SoundCloud",
+                            "thumbnail": og_pic.get("content", "") if og_pic else "",
+                            "webpage_url": canonical_url,
+                            "track_name": track_val,
+                            "artist_name": artist_val,
+                        }]
+        except Exception:
+            pass
+
+        try:
+            parsed_u = urllib.parse.urlparse(canonical_url)
+            parts = [urllib.parse.unquote(p) for p in parsed_u.path.split("/") if p]
+            if len(parts) >= 2 and parts[1].lower() not in ("sets", "likes", "reposts", "tracks", "albums"):
+                artist_slug = parts[0].replace("-", " ").strip()
+                track_slug = re.sub(r"[-_]+", " ", parts[1]).strip()
+                if track_slug:
+                    return [{
+                        "title": track_slug,
+                        "search_query": f"{track_slug} {artist_slug}".strip(),
+                        "id": None,
+                        "duration": 0,
+                        "uploader": artist_slug or "SoundCloud",
+                        "thumbnail": "",
+                        "webpage_url": canonical_url,
+                        "track_name": track_slug,
+                        "artist_name": artist_slug,
+                    }]
         except Exception:
             pass
 

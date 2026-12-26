@@ -2180,7 +2180,7 @@ class GuildPlayer:
         preload_first_http = yt_blocked and (self.current is None and not self.queue)
         is_url = q.startswith("http://") or q.startswith("https://")
         if is_url:
-            if not any(d in q.lower() for d in ("youtube.com", "youtu.be", "soundcloud.com")):
+            if not any(d in q.lower() for d in ("youtube.com", "youtu.be")):
                 return None
             try:
                 found = await asyncio.wait_for(
@@ -2321,7 +2321,7 @@ class GuildPlayer:
                     return None
 
         target_node = self._target_lavalink_node()
-        if is_url and any(d in sq for d in ("youtube.com", "youtu.be", "soundcloud.com")):
+        if is_url and any(d in sq for d in ("youtube.com", "youtu.be")):
             try:
                 found = await wavelink.Playable.search(sq, node=target_node)
                 cands = self._extract_lavalink_candidates(found)
@@ -2416,14 +2416,41 @@ class GuildPlayer:
 
         used_bridge = False
         if not playable:
+            is_sc_url = is_url and (
+                "soundcloud.com" in sq.lower()
+                or "soundcloud.com" in str(next_item.get("webpage_url", "")).lower()
+            )
             stream_meta = await self.resolver.get_live_stream(
                 sq or next_item.get("title", ""),
                 expected_duration=exp_dur,
             )
-            if not stream_meta or not stream_meta.get("stream_url"):
+            if is_sc_url and (
+                not stream_meta
+                or not stream_meta.get("stream_url")
+                or "/preview/" in str(stream_meta.get("stream_url") or "").lower()
+            ):
+                sc_query = f"{track_name} {artist_name}".strip() or next_item.get("title") or ""
+                clean_sc_q = self.resolver.clean_for_search(sc_query) or sc_query
+                if clean_sc_q and not clean_sc_q.startswith(("http://", "https://")):
+                    ytm_res, yt_res = await asyncio.gather(
+                        wavelink.Playable.search(clean_sc_q, source=wavelink.TrackSource.YouTubeMusic, node=target_node),
+                        wavelink.Playable.search(clean_sc_q, source=wavelink.TrackSource.YouTube, node=target_node),
+                        return_exceptions=True,
+                    )
+                    best_cand = None
+                    best_score = -999999
+                    for is_ytm_pool, res_pool in ((True, ytm_res), (False, yt_res)):
+                        cands = self._extract_lavalink_candidates(res_pool)
+                        cand, sc_score = self._rank_lavalink_candidates(cands, clean_sc_q, exp_dur, track_name, artist_name, is_ytm=is_ytm_pool)
+                        if cand is not None and sc_score > best_score:
+                            best_cand, best_score = cand, sc_score
+                    if best_cand is not None:
+                        playable = best_cand
+                        stream_meta = None
+            if not playable and (not stream_meta or not stream_meta.get("stream_url")):
                 track_title = next_item.get("title") or sq
                 stream_meta = await self.resolver.get_fallback_stream(track_title)
-            if stream_meta and stream_meta.get("stream_url"):
+            if not playable and stream_meta and stream_meta.get("stream_url"):
                 raw_stream_url = stream_meta["stream_url"]
                 hdrs = stream_meta.get("http_headers") or {}
                 yt_proxy = getattr(self.resolver, "yt_proxy", "") or ""
@@ -2434,6 +2461,7 @@ class GuildPlayer:
                     or "bilibili.com" in sq
                     or "b23.tv" in sq
                     or "bilibili.com" in str(next_item.get("webpage_url", ""))
+                    or is_sc_url
                     or ".m3u8" in raw_stream_url.lower()
                     or any(k.lower() in ("referer", "origin") for k in hdrs)
                     or (bool(yt_proxy) and is_yt_raw)
@@ -2451,7 +2479,16 @@ class GuildPlayer:
                     bridge = getattr(self.bot, "audio_bridge", None)
                     if bridge and bridge.is_running:
                         try:
-                            src_prefix = "sv" if "streetvoice.com" in (sq + str(next_item.get("webpage_url", ""))) else ("bili" if ("bilibili.com" in sq or "b23.tv" in sq or "bilibili.com" in str(next_item.get("webpage_url", ""))) else ("yt" if is_yt_raw else "stream"))
+                            if "streetvoice.com" in (sq + str(next_item.get("webpage_url", ""))):
+                                src_prefix = "sv"
+                            elif "bilibili.com" in sq or "b23.tv" in sq or "bilibili.com" in str(next_item.get("webpage_url", "")):
+                                src_prefix = "bili"
+                            elif is_sc_url:
+                                src_prefix = "sc"
+                            elif is_yt_raw:
+                                src_prefix = "yt"
+                            else:
+                                src_prefix = "stream"
                             bridge_url = bridge.register_stream(
                                 raw_stream_url,
                                 http_headers=hdrs,
@@ -2518,8 +2555,14 @@ class GuildPlayer:
 
         is_http_playable = used_bridge or getattr(playable, "source", "") == "http" or getattr(playable, "title", None) in (None, "", "Unknown title")
         if is_http_playable:
-            title_val = next_item.get("title") or (stream_meta or {}).get("title") or "Unknown"
-            uploader_val = next_item.get("uploader") or (stream_meta or {}).get("uploader") or "Unknown"
+            placeholder_titles = ("", "Unknown", "Unknown title", "Bilibili Track")
+            placeholder_uploaders = ("", "Unknown", "Bilibili", "SoundCloud")
+            ni_title = str(next_item.get("title") or "").strip()
+            sm_title = str((stream_meta or {}).get("title") or "").strip()
+            ni_up = str(next_item.get("uploader") or "").strip()
+            sm_up = str((stream_meta or {}).get("uploader") or "").strip()
+            title_val = (ni_title if ni_title not in placeholder_titles else sm_title) or ni_title or sm_title or "Unknown"
+            uploader_val = (ni_up if ni_up not in placeholder_uploaders else sm_up) or ni_up or sm_up or "Unknown"
             thumb_val = next_item.get("thumbnail") or (stream_meta or {}).get("thumbnail") or ""
             web_val = next_item.get("webpage_url") or (stream_meta or {}).get("webpage_url") or ""
             stream_val = (stream_meta or {}).get("stream_url") or web_val
