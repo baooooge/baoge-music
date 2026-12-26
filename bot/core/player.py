@@ -2020,6 +2020,11 @@ class GuildPlayer:
             sb_off = self.resolver.get_cached_sponsorblock_offset(str(vid_id_pre))
             if sb_off is not None:
                 start_off = sb_off
+            elif not allow_bridge:
+                try:
+                    start_off = await self.resolver._fetch_sponsorblock_offset(str(vid_id_pre))
+                except Exception:
+                    pass
 
         yt_proxy = getattr(self.resolver, "yt_proxy", "") or ""
         effective_prefer_bridge = bool(prefer_bridge or yt_proxy)
@@ -2546,6 +2551,10 @@ class GuildPlayer:
             offset = await self.resolver._fetch_sponsorblock_offset(vid_id)
             if offset < 3.0:
                 return
+            curr_stream = str((self.current or {}).get("stream_url") or "")
+            active_id = str(getattr(self, "_active_playable_id", "") or "")
+            if "googlevideo.com" in curr_stream.lower() or "googlevideo.com" in active_id.lower():
+                return
             while True:
                 if self.stream_token != expected_token or self.is_manual_interruption:
                     return
@@ -3000,10 +3009,18 @@ class GuildPlayer:
                         self._track_ended_with_error = False
                         self._last_track_was_stuck = False
                         fb_url = (self.current or {}).get("webpage_url") or next_item.get("webpage_url") or ""
+                        vid_id_fb = (self.current or {}).get("id") or next_item.get("id") or ""
+                        if fb_url and ("youtube.com" in fb_url or "youtu.be" in fb_url):
+                            yt_fb_url = fb_url
+                        elif vid_id_fb and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id_fb)):
+                            yt_fb_url = f"https://www.youtube.com/watch?v={vid_id_fb}"
+                        else:
+                            yt_fb_url = ""
                         exc_msg = getattr(self, "_last_track_exception_msg", "")
-                        is_yt_fb = bool(fb_url and ("youtube.com" in fb_url or "youtu.be" in fb_url))
+                        is_yt_fb = bool(yt_fb_url)
                         is_302_http = "302" in exc_msg
-                        if fb_url and (is_yt_fb or is_302_http):
+                        retry_url = yt_fb_url or fb_url
+                        if retry_url and (is_yt_fb or is_302_http or was_stuck):
                             retry_num = next_item.get("_http_retry_count", 0) + 1
                             retry_item = dict(next_item)
                             if self.current:
@@ -3012,8 +3029,8 @@ class GuildPlayer:
                                 retry_item["uploader"] = self.current.get("uploader") or retry_item.get("uploader")
                                 retry_item["duration"] = self.current.get("duration") or retry_item.get("duration")
                                 retry_item["thumbnail"] = self.current.get("thumbnail") or retry_item.get("thumbnail")
-                                retry_item["webpage_url"] = fb_url
-                            retry_item["search_query"] = fb_url
+                                retry_item["webpage_url"] = fb_url or retry_url
+                            retry_item["search_query"] = retry_url
                             if is_yt_fb:
                                 retry_item["_lavalink_http_fallback"] = True
                             retry_item["_force_refresh_http"] = True

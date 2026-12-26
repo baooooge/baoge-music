@@ -372,6 +372,7 @@ class UniversalResolver:
         self.spotify_client_secret = os.getenv("SPOTIFY_CLIENT_SECRET", "")
         self._spotify_token = None
         self._spotify_token_expiry = 0
+        self.youtube_api_key = os.getenv("YOUTUBE_API_KEY", "").strip()
         self.alert_callback = None
         self._cookie_rate_limited_until = 0.0
         self._prefer_pot_direct_until = 0.0
@@ -2568,6 +2569,162 @@ class UniversalResolver:
 
         return score
 
+    @staticmethod
+    def _parse_iso8601_duration(dur: str) -> int:
+        if not dur or not isinstance(dur, str):
+            return 0
+        m = re.match(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$", dur.strip())
+        if not m:
+            return 0
+        days, hours, mins, secs = (int(x) if x else 0 for x in m.groups())
+        return days * 86400 + hours * 3600 + mins * 60 + secs
+
+    async def _fetch_youtube_api_videos(self, video_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        if not self.youtube_api_key or not video_ids:
+            return {}
+        seen = set()
+        clean_ids: List[str] = []
+        for raw_id in video_ids:
+            vid = str(raw_id or "").strip()
+            if re.match(r"^[0-9A-Za-z_-]{11}$", vid) and vid not in seen:
+                seen.add(vid)
+                clean_ids.append(vid)
+        if not clean_ids:
+            return {}
+        results: Dict[str, Dict[str, Any]] = {}
+        session = await self.get_session()
+        for i in range(0, len(clean_ids), 50):
+            chunk = clean_ids[i:i + 50]
+            try:
+                async with session.get(
+                    "https://www.googleapis.com/youtube/v3/videos",
+                    params={
+                        "part": "snippet,contentDetails",
+                        "id": ",".join(chunk),
+                        "key": self.youtube_api_key,
+                    },
+                    timeout=aiohttp.ClientTimeout(total=6),
+                ) as resp:
+                    if resp.status != 200:
+                        self._debug_log(f"YouTube API videos.list HTTP {resp.status}")
+                        continue
+                    data = await resp.json()
+                    for item in data.get("items") or []:
+                        vid = item.get("id") or ""
+                        if not vid:
+                            continue
+                        snippet = item.get("snippet") or {}
+                        content = item.get("contentDetails") or {}
+                        title = (snippet.get("title") or "").strip()
+                        if not title or title in ("Private video", "Deleted video"):
+                            continue
+                        channel = (snippet.get("channelTitle") or "YouTube").strip()
+                        dur_sec = self._parse_iso8601_duration(content.get("duration") or "")
+                        thumbs = snippet.get("thumbnails") or {}
+                        thumb = (
+                            (thumbs.get("high") or {}).get("url")
+                            or (thumbs.get("medium") or {}).get("url")
+                            or (thumbs.get("default") or {}).get("url")
+                            or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                        )
+                        url = f"https://www.youtube.com/watch?v={vid}"
+                        results[vid] = {
+                            "id": vid,
+                            "title": title,
+                            "uploader": channel,
+                            "duration": dur_sec,
+                            "thumbnail": thumb,
+                            "webpage_url": url,
+                            "search_query": url,
+                        }
+            except Exception as e:
+                self._debug_log(f"YouTube API videos.list failed: {e}")
+        return results
+
+    async def _resolve_youtube_api_playlist(self, playlist_id: str, max_items: int = 200) -> List[Dict[str, Any]]:
+        if not self.youtube_api_key or not playlist_id:
+            return []
+        session = await self.get_session()
+        snippets: List[tuple[str, Dict[str, Any]]] = []
+        ordered_ids: List[str] = []
+        page_token: Optional[str] = None
+        while len(ordered_ids) < max_items:
+            params: Dict[str, Any] = {
+                "part": "snippet,contentDetails",
+                "playlistId": playlist_id,
+                "maxResults": min(50, max_items - len(ordered_ids)),
+                "key": self.youtube_api_key,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            try:
+                async with session.get(
+                    "https://www.googleapis.com/youtube/v3/playlistItems",
+                    params=params,
+                    timeout=aiohttp.ClientTimeout(total=6),
+                ) as resp:
+                    if resp.status != 200:
+                        self._debug_log(f"YouTube API playlistItems.list HTTP {resp.status} for {playlist_id}")
+                        break
+                    data = await resp.json()
+            except Exception as e:
+                self._debug_log(f"YouTube API playlistItems.list failed for {playlist_id}: {e}")
+                break
+            items = data.get("items") or []
+            if not items:
+                break
+            for item in items:
+                snippet = item.get("snippet") or {}
+                content = item.get("contentDetails") or {}
+                title = (snippet.get("title") or "").strip()
+                vid = (content.get("videoId") or (snippet.get("resourceId") or {}).get("videoId") or "").strip()
+                if not vid or not re.match(r"^[0-9A-Za-z_-]{11}$", vid):
+                    continue
+                if title in ("Private video", "Deleted video"):
+                    continue
+                ordered_ids.append(vid)
+                snippets.append((vid, snippet))
+                if len(ordered_ids) >= max_items:
+                    break
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        if not ordered_ids:
+            return []
+        details = await self._fetch_youtube_api_videos(ordered_ids)
+        tracks: List[Dict[str, Any]] = []
+        for vid, snippet in snippets:
+            if vid in details:
+                tracks.append(details[vid])
+                continue
+            title = (snippet.get("title") or "").strip()
+            if not title or title in ("Private video", "Deleted video"):
+                continue
+            thumbs = snippet.get("thumbnails") or {}
+            thumb = (
+                (thumbs.get("high") or {}).get("url")
+                or (thumbs.get("medium") or {}).get("url")
+                or (thumbs.get("default") or {}).get("url")
+                or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            )
+            url = f"https://www.youtube.com/watch?v={vid}"
+            tracks.append({
+                "id": vid,
+                "title": title,
+                "uploader": (snippet.get("videoOwnerChannelTitle") or snippet.get("channelTitle") or "YouTube").strip(),
+                "duration": 0,
+                "thumbnail": thumb,
+                "webpage_url": url,
+                "search_query": url,
+            })
+        return tracks
+
+    async def _resolve_youtube_api_video(self, video_id: str) -> Optional[Dict[str, Any]]:
+        if not self.youtube_api_key or not video_id:
+            return None
+        details = await self._fetch_youtube_api_videos([video_id])
+        return details.get(video_id)
+
     async def _resolve_raw_search(self, query: str, expected_duration: int = 0, preload_stream: bool = True) -> List[Dict[str, Any]]:
         loop = asyncio.get_running_loop()
         is_url = query.startswith(("http://", "https://"))
@@ -2692,6 +2849,16 @@ class UniversalResolver:
 
         try:
             if is_url:
+                if self.youtube_api_key and not is_yt_mix and _url_host_matches(query, ("youtube.com", "youtu.be")):
+                    pl_match = re.search(r"[?&]list=([A-Za-z0-9_-]{10,})", query)
+                    if pl_match and not pl_match.group(1).startswith(("RD", "UL")):
+                        try:
+                            api_tracks = await self._resolve_youtube_api_playlist(pl_match.group(1))
+                            if api_tracks:
+                                self._debug_log(f"YouTube API playlist success: {len(api_tracks)} items")
+                                return api_tracks
+                        except Exception as e:
+                            self._debug_log(f"YouTube API playlist error: {e}")
                 if preload_stream and not re.search(r"[?&]list=", query):
                     self._spawn_bg_task(self.get_live_stream(query))
                 info = await _safe_extract(query, target_playlistend)
@@ -2709,9 +2876,16 @@ class UniversalResolver:
 
             if not info:
                 if is_url and _url_host_matches(query, ("youtube.com", "youtu.be")):
+                    v_match = _YT_VIDEO_ID_RE.search(query)
+                    if self.youtube_api_key and v_match:
+                        try:
+                            api_vid = await self._resolve_youtube_api_video(v_match.group(1))
+                            if api_vid:
+                                return [api_vid]
+                        except Exception as e:
+                            self._debug_log(f"YouTube API video fallback error: {e}")
                     fallback_title = await self._fetch_title_from_oembed(query)
                     if fallback_title:
-                        v_match = _YT_VIDEO_ID_RE.search(query)
                         vid_id = v_match.group(1) if v_match else None
                         return [{
                             "title": fallback_title,

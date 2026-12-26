@@ -45,6 +45,7 @@ BaoGe Music Bot is a self-hosted Discord music bot engineered for stability, mul
    cp .env.example .env
    cp lavalink/application.example.yml lavalink/application.yml
    (Edit .env and enter your DISCORD_TOKEN)
+   (All platform API keys such as SPOTIFY_*, YOUTUBE_API_KEY, and KKBOX_* are optional — leave them blank to use built-in fallbacks)
 
 3. Run the container:
    docker compose up -d --build
@@ -110,6 +111,7 @@ BaoGe Music Bot 是一款專為錄音室級高保真音質設計的 Discord 音�
    cp .env.example .env
    cp lavalink/application.example.yml lavalink/application.yml
    (編輯 .env 並填入 DISCORD_TOKEN)
+   (Spotify、YouTube Data API v3、KKBOX 等平台 API 金鑰皆為選填，不一定要填，留空也會自動使用內建解析)
 
 3. 啟動服務：
    docker compose up -d --build
@@ -175,6 +177,7 @@ BaoGe Music Bot 是一款专为录音室级高保真音质设计的 Discord 音�
    cp .env.example .env
    cp lavalink/application.example.yml lavalink/application.yml
    (编辑 .env 并填入你的 DISCORD_TOKEN)
+   (Spotify、YouTube Data API v3、KKBOX 等平台 API 密钥均为选填，留空也会自动使用内置解析)
 
 3. 启动服务：
    docker compose up -d --build
@@ -240,6 +243,7 @@ BaoGe Music Bot は、スタジオ品質の高音質再生、マルチプラッ�
    cp .env.example .env
    cp lavalink/application.example.yml lavalink/application.yml
    (.env を編集して DISCORD_TOKEN を入力)
+   (Spotify / YouTube Data API v3 / KKBOX などの API キーはすべて任意です。未設定でも内蔵パーサーで動作します)
 
 3. コンテナの起動:
    docker compose up -d --build
