@@ -1462,25 +1462,64 @@ def check_voice_control_permission(interaction: discord.Interaction, player: Opt
     return True, None
 
 
-_AUTOCOMPLETE_THROTTLE: Dict[int, float] = {}
+_AUTOCOMPLETE_THROTTLE: Dict[int, tuple[float, list[str]]] = {}
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text or ""))
 
 
 async def play_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    clean = (current or "").strip()[:100]
-    if not clean or len(clean) < 2 or clean.startswith(("http://", "https://")):
+    raw = (current or "").strip()
+    if not raw:
         return []
+    if raw.startswith(("http://", "https://")) or bot.resolver.normalize_url_scheme(raw) != raw:
+        return []
+    clean = raw[:100]
+    if len(clean) < 2 and not _has_cjk(clean):
+        return [app_commands.Choice(name=clean, value=clean)]
+
     now_m = time.monotonic()
-    last_t = _AUTOCOMPLETE_THROTTLE.get(interaction.user.id, 0.0)
-    if (now_m - last_t) < 0.5:
-        return []
-    _AUTOCOMPLETE_THROTTLE[interaction.user.id] = now_m
+    last_entry = _AUTOCOMPLETE_THROTTLE.get(interaction.user.id)
+    if last_entry is not None:
+        last_t, last_items = last_entry
+        if (now_m - last_t) < 0.35:
+            merged: list[str] = [clean]
+            seen = {clean.lower()}
+            for item in last_items:
+                s = item.strip()
+                if s and s.lower() not in seen:
+                    seen.add(s.lower())
+                    merged.append(s)
+                if len(merged) >= 8:
+                    break
+            return [app_commands.Choice(name=s[:100], value=s[:100]) for s in merged[:8]]
+
+    loc = bot.get_guild_locale(interaction.guild, getattr(interaction, "locale", None))
+    suggestions: list[str] = []
+    try:
+        suggestions = await asyncio.wait_for(
+            bot.resolver.get_search_suggestions(clean, locale=loc, limit=8),
+            timeout=0.9,
+        )
+    except Exception:
+        suggestions = []
+
+    final_items: list[str] = [clean]
+    seen = {clean.lower()}
+    for item in suggestions:
+        s = (item or "").strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            final_items.append(s)
+        if len(final_items) >= 8:
+            break
+
+    _AUTOCOMPLETE_THROTTLE[interaction.user.id] = (now_m, final_items)
     if len(_AUTOCOMPLETE_THROTTLE) > 5000:
         _AUTOCOMPLETE_THROTTLE.pop(next(iter(_AUTOCOMPLETE_THROTTLE)), None)
-    try:
-        suggestions = await asyncio.wait_for(bot.resolver.get_search_suggestions(clean), timeout=0.8)
-        return [app_commands.Choice(name=s[:100], value=s[:100]) for s in suggestions[:5]]
-    except Exception:
-        return []
+    return [app_commands.Choice(name=s[:100], value=s[:100]) for s in final_items[:8]]
 
 @bot.tree.command(name="play", description=T("Play a song or playlist from title or URL", "cmd_play"))
 @app_commands.guild_only()

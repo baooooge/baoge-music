@@ -814,19 +814,63 @@ class UniversalResolver:
                 self._stream_cache.pop(norm, None)
                 self._stream_cache.pop(f"direct_yt:{norm}", None)
 
-    async def get_search_suggestions(self, current: str) -> List[str]:
-        if not current or current.startswith(("http://", "https://")):
+    async def get_search_suggestions(self, current: str, locale: str = "zh_TW", limit: int = 8) -> List[str]:
+        raw = (current or "").strip()
+        if not raw or raw.startswith(("http://", "https://")) or self.normalize_url_scheme(raw) != raw:
             return []
-        url = f"https://suggestqueries.google.com/complete/search?client=youtube&ds=yt&q={urllib.parse.quote(current, safe='')}"
+        limit = max(1, int(limit or 8))
+        locale_map = {
+            "zh_TW": ("zh-TW", "TW"),
+            "zh_CN": ("zh-CN", "CN"),
+            "ja_JP": ("ja", "JP"),
+        }
+        hl, gl = locale_map.get(locale, ("en", "US"))
+        if not hasattr(self, "_suggest_cache"):
+            self._suggest_cache: OrderedDict[tuple[str, str], tuple[float, List[str]]] = OrderedDict()
+        cache_key = (hl, raw.lower())
+        now = time.monotonic()
+        cached = self._suggest_cache.get(cache_key)
+        if cached is not None:
+            cached_at, cached_items = cached
+            if (now - cached_at) < 60.0:
+                self._suggest_cache.move_to_end(cache_key)
+                return list(cached_items[:limit])
+            self._suggest_cache.pop(cache_key, None)
+
+        allow_hash = raw.startswith("#")
+        url = (
+            "https://suggestqueries.google.com/complete/search"
+            f"?client=youtube&ds=yt&hl={hl}&gl={gl}&q={urllib.parse.quote(raw, safe='')}"
+        )
         try:
             session = await self.get_session()
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=2)) as resp:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=1.5)) as resp:
                 if resp.status == 200:
                     text = await resp.text()
                     match = re.search(r"window\.google\.ac\.h\((.*)\)", text)
                     if match:
                         data = json.loads(match.group(1))
-                        return [item[0] for item in data[1][:5]]
+                        items = data[1] if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list) else []
+                        results: List[str] = []
+                        seen: set[str] = set()
+                        for item in items:
+                            if not item or not isinstance(item[0], str):
+                                continue
+                            s = item[0].strip()
+                            if not s:
+                                continue
+                            if not allow_hash and s.startswith("#"):
+                                continue
+                            low = s.lower()
+                            if low in seen:
+                                continue
+                            seen.add(low)
+                            results.append(s)
+                        self._suggest_cache[cache_key] = (now, results)
+                        self._suggest_cache.move_to_end(cache_key)
+                        while len(self._suggest_cache) > 500:
+                            self._suggest_cache.popitem(last=False)
+                        return list(results[:limit])
         except Exception:
             pass
         return []
@@ -2701,8 +2745,11 @@ class UniversalResolver:
                         score += 5500
                         if clean_t in t_matched:
                             score += 1000
-                elif clean_q and clean_t and clean_q == clean_t:
-                    score += 1500
+                elif clean_q and clean_t:
+                    if clean_q == clean_t:
+                        score += 5000
+                    elif len(clean_q) <= 2 and len(clean_t) >= len(clean_q) + 3:
+                        score -= 1500
 
         is_official_art = bool(artwork_url and "lh3.googleusercontent.com" in artwork_url.lower())
         is_topic = (" - topic" in u or u.endswith(" topic"))
