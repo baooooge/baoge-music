@@ -2502,6 +2502,25 @@ class GuildPlayer:
                             playable = cands[0] if cands else None
                             if playable is not None:
                                 used_bridge = True
+                            elif src_prefix == "bili":
+                                cache_k = self.resolver._normalize_stream_cache_key(sq)
+                                async with self.resolver._cache_lock:
+                                    self.resolver._stream_cache.pop(cache_k, None)
+                                retry_meta = await self.resolver.get_live_stream(sq, expected_duration=exp_dur)
+                                if retry_meta and retry_meta.get("stream_url"):
+                                    stream_meta = retry_meta
+                                    retry_bridge_url = bridge.register_stream(
+                                        retry_meta["stream_url"],
+                                        http_headers=retry_meta.get("http_headers") or hdrs,
+                                        track_id=retry_meta.get("id") or next_item.get("id"),
+                                        is_live=bool(retry_meta.get("is_live", False)),
+                                        source_prefix=src_prefix,
+                                    )
+                                    found = await wavelink.Playable.search(retry_bridge_url, node=target_node)
+                                    cands = self._extract_lavalink_candidates(found)
+                                    playable = cands[0] if cands else None
+                                    if playable is not None:
+                                        used_bridge = True
                         except Exception:
                             playable = None
 

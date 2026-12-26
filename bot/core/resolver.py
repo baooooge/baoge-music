@@ -831,8 +831,21 @@ class UniversalResolver:
             pass
         return []
 
+    @staticmethod
+    def normalize_url_scheme(query: str) -> str:
+        q = (query or "").strip()
+        if not q or q.startswith(("http://", "https://")):
+            return q
+        if re.match(
+            r"^(?:www\.|m\.|music\.|open\.|play\.)?(?:bilibili\.com|b23\.tv|youtube\.com|youtu\.be|spotify\.com|spotify\.link|apple\.com|soundcloud\.com|on\.soundcloud\.com|streetvoice\.com|kkbox\.com)/",
+            q,
+            re.IGNORECASE,
+        ):
+            return f"https://{q}"
+        return q
+
     async def resolve_metadata_batch(self, query: str, preload_stream: bool = True) -> List[Dict[str, Any]]:
-        query = query.strip()
+        query = self.normalize_url_scheme(query)
         now = time.time()
         async with self._cache_lock:
             if query in self._meta_cache:
@@ -3887,6 +3900,18 @@ class UniversalResolver:
 
             stream_url = info.get("url")
             chosen_format = None
+            if is_bili and info.get("formats") and (
+                not stream_url or "akamaized.net" in str(stream_url).lower()
+            ):
+                bili_audio = [
+                    f for f in (info.get("formats") or [])
+                    if f.get("acodec") != "none" and f.get("vcodec") == "none" and f.get("url")
+                ]
+                non_akam = [f for f in bili_audio if "akamaized.net" not in str(f.get("url")).lower()]
+                if non_akam:
+                    non_akam.sort(key=lambda f: float(f.get("abr") or f.get("tbr") or 0.0), reverse=True)
+                    chosen_format = non_akam[0]
+                    stream_url = chosen_format.get("url")
             if not stream_url:
                 formats = info.get("formats", [])
                 audio_formats = [f for f in formats if f.get("acodec") != "none"]

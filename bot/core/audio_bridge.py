@@ -584,7 +584,7 @@ class AudioBridge:
             self._active_procs.add(proc)
 
             assert proc.stdout is not None
-            first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25.0)
+            first_chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=25.0)
             if not first_chunk:
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)

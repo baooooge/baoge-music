@@ -1494,10 +1494,11 @@ async def play(interaction: discord.Interaction, search: str):
     if not search:
         return await interaction.response.send_message(bot.i18n.get("NO_AUDIO_FOUND", loc), ephemeral=True)
 
+    search = bot.resolver.normalize_url_scheme(search)
     if not bot.security_gateway.is_url(search):
         extracted_url = bot.security_gateway.extract_embedded_url(raw_search)
         if extracted_url:
-            search = extracted_url
+            search = bot.resolver.normalize_url_scheme(extracted_url)
 
     if bot.security_gateway.is_url(search):
         is_allowed, _ = bot.security_gateway.validate_url(search)
