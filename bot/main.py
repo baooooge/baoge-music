@@ -1809,7 +1809,7 @@ async def seek(interaction: discord.Interaction, timestamp: str):
     allowed, err_msg = check_voice_control_permission(interaction, player)
     if not allowed:
         return await interaction.response.send_message(err_msg, ephemeral=True)
-    if player.current.get("is_live") or getattr(player, "_current_used_bridge", False) or (player.is_lavalink_vc() and not getattr(getattr(player.voice_client, "current", None), "is_seekable", True)):
+    if not player.can_seek():
         live_msgs = {
             "zh_TW": "目前串流不支援進度跳轉。",
             "zh_CN": "当前流不支持进度跳转。",

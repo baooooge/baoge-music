@@ -764,7 +764,7 @@ class PlayerControls(discord.ui.View):
         i18n = self.player.bot.i18n
         if not self.player.voice_client or not self.player.current:
             return await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
-        if self.player.current.get("is_live") or getattr(self.player, "_current_used_bridge", False) or (self.player.is_lavalink_vc() and not getattr(getattr(self.player.voice_client, "current", None), "is_seekable", True)):
+        if not self.player.can_seek():
             live_msgs = {
                 "zh_TW": "目前串流不支援進度跳轉。",
                 "zh_CN": "当前流不支持进度跳转。",
@@ -793,7 +793,7 @@ class PlayerControls(discord.ui.View):
         i18n = self.player.bot.i18n
         if not self.player.voice_client or not self.player.current:
             return await self._safe_send(interaction, i18n.get("CMD_NOT_PLAYING", loc), ephemeral=True)
-        if self.player.current.get("is_live") or getattr(self.player, "_current_used_bridge", False) or (self.player.is_lavalink_vc() and not getattr(getattr(self.player.voice_client, "current", None), "is_seekable", True)):
+        if not self.player.can_seek():
             live_msgs = {
                 "zh_TW": "目前串流不支援進度跳轉。",
                 "zh_CN": "当前流不支持进度跳转。",
@@ -1551,6 +1551,27 @@ class GuildPlayer:
                     vc.stop()
                 except Exception:
                     pass
+
+    def can_seek(self) -> bool:
+        if not self.voice_client or not self.current:
+            return False
+        if self.current.get("is_live"):
+            return False
+        if self.is_lavalink_vc():
+            if bool(getattr(self, "_current_used_bridge", False)):
+                bridge = getattr(self.bot, "audio_bridge", None)
+                raw_stream_url = str((self.current or {}).get("stream_url") or "")
+                return bool(
+                    bridge
+                    and bridge.is_running
+                    and raw_stream_url.startswith(("http://", "https://"))
+                    and wavelink is not None
+                )
+            vc_cur = getattr(self.voice_client, "current", None)
+            if vc_cur is None or not getattr(vc_cur, "is_seekable", True):
+                return False
+            return True
+        return bool(self.current.get("stream_url"))
 
     async def seek(self, seconds: int) -> bool:
         if not self.voice_client or not self.current:
