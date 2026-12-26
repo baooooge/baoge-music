@@ -1555,9 +1555,10 @@ class GuildPlayer:
     async def seek(self, seconds: int) -> bool:
         if not self.voice_client or not self.current:
             return False
-        if self.current.get("is_live") or getattr(self, "_current_used_bridge", False):
+        if self.current.get("is_live"):
             return False
-        if self.is_lavalink_vc():
+        use_bridge_seek = bool(getattr(self, "_current_used_bridge", False))
+        if self.is_lavalink_vc() and not use_bridge_seek:
             vc_cur = getattr(self.voice_client, "current", None)
             if vc_cur is None or not getattr(vc_cur, "is_seekable", True):
                 return False
@@ -1569,6 +1570,55 @@ class GuildPlayer:
             if not self.vc_is_connected():
                 return False
             async with self._seek_lock:
+                if use_bridge_seek:
+                    bridge = getattr(self.bot, "audio_bridge", None)
+                    raw_stream_url = str((self.current or {}).get("stream_url") or "")
+                    if not bridge or not bridge.is_running or not raw_stream_url.startswith(("http://", "https://")) or wavelink is None:
+                        return False
+                    try:
+                        bridge_url = bridge.register_stream(
+                            raw_stream_url,
+                            http_headers=dict(self.current.get("http_headers") or {}),
+                            track_id=self.current.get("id"),
+                            is_live=False,
+                            source_prefix=str(self.current.get("_bridge_source_prefix") or "stream"),
+                            proxy_url=self.current.get("_bridge_proxy_url"),
+                            start_seconds=float(seconds),
+                        )
+                        found = await wavelink.Playable.search(bridge_url, node=self._target_lavalink_node())
+                        cands = self._extract_lavalink_candidates(found)
+                        if not cands:
+                            return False
+                        new_playable = cands[0]
+                        was_paused = self.vc_is_paused()
+                        play_filters = self._build_lavalink_filters()
+                        self.is_restarting_stream = True
+                        try:
+                            self._active_playable_id = getattr(new_playable, "identifier", None)
+                            await self.voice_client.play(
+                                new_playable,
+                                start=0,
+                                volume=int(round(self.volume * 100)),
+                                paused=was_paused,
+                                filters=play_filters,
+                            )
+                        finally:
+                            self.is_restarting_stream = False
+                        now_ts = time.time()
+                        self._bridge_time_offset = float(seconds)
+                        self._pending_seek_pos = None
+                        self._pending_seek_at = 0.0
+                        if self.current:
+                            self.current["start_offset"] = float(seconds)
+                        self.track_start_time = now_ts - seconds
+                        if was_paused:
+                            self.pause_time = now_ts
+                        await self.update_panel_inplace(force=True)
+                        return True
+                    except Exception as ex:
+                        self._pending_seek_pos = None
+                        logging.getLogger("discord.player").error("AudioBridge seek failed: %s", ex)
+                        return False
                 try:
                     self._pending_seek_pos = seconds
                     self._pending_seek_at = time.time()
@@ -2144,6 +2194,9 @@ class GuildPlayer:
             "start_offset": start_off,
             "_used_bridge": used_bridge,
             "_bridge_applied_offset": bridge_applied_offset,
+            "http_headers": dict(stream_meta.get("http_headers") or {}),
+            "_bridge_source_prefix": "yt",
+            "_bridge_proxy_url": yt_proxy or None,
         }
         return playable, track_info
 
@@ -2415,6 +2468,8 @@ class GuildPlayer:
             playable = best_cand
 
         used_bridge = False
+        bridge_src_prefix = "stream"
+        bridge_proxy_val = None
         if not playable:
             is_sc_url = is_url and (
                 "soundcloud.com" in sq.lower()
@@ -2502,6 +2557,8 @@ class GuildPlayer:
                             playable = cands[0] if cands else None
                             if playable is not None:
                                 used_bridge = True
+                                bridge_src_prefix = src_prefix
+                                bridge_proxy_val = (yt_proxy if (yt_proxy and is_yt_raw) else None)
                             elif src_prefix == "bili":
                                 cache_k = self.resolver._normalize_stream_cache_key(sq)
                                 async with self.resolver._cache_lock:
@@ -2521,6 +2578,8 @@ class GuildPlayer:
                                     playable = cands[0] if cands else None
                                     if playable is not None:
                                         used_bridge = True
+                                        bridge_src_prefix = src_prefix
+                                        bridge_proxy_val = None
                         except Exception:
                             playable = None
 
@@ -2603,6 +2662,9 @@ class GuildPlayer:
             "is_live": bool(getattr(playable, "is_stream", False)) if not used_bridge else bool((stream_meta or {}).get("is_live", False)),
             "start_offset": start_off,
             "_used_bridge": used_bridge,
+            "http_headers": dict((stream_meta or {}).get("http_headers") or {}),
+            "_bridge_source_prefix": bridge_src_prefix,
+            "_bridge_proxy_url": bridge_proxy_val,
         }
         if store_cache and not used_bridge:
             self._store_pre_resolved(cache_key, playable, track_info)

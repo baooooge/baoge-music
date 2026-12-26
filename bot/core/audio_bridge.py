@@ -382,7 +382,7 @@ class AudioBridge:
             "start_seconds": 0.0 if bool(is_live) else self._sanitize_start_seconds(start_seconds),
             "created_at": time.monotonic(),
         }
-        return f"{self.public_base_url}/stream/{token}.ogg"
+        return f"{self.public_base_url}/stream/{token}.mp3"
 
     async def _resolve_ffmpeg_http_proxy(self, proxy_url: Optional[str]) -> Optional[str]:
         raw = (proxy_url or "").strip()
@@ -420,14 +420,14 @@ class AudioBridge:
                 fp = os.path.join(self._cache_dir, f)
                 if not os.path.isfile(fp):
                     continue
-                if f.endswith(".ogg.part"):
+                if f.endswith((".mp3.part", ".ogg.part")):
                     try:
                         if (now - os.path.getmtime(fp)) > STALE_PART_AGE_SECONDS:
                             os.remove(fp)
                     except Exception:
                         pass
                     continue
-                if f.endswith(".ogg"):
+                if f.endswith((".mp3", ".ogg")):
                     st = os.stat(fp)
                     total_size += st.st_size
                     entries.append((st.st_mtime, st.st_size, fp))
@@ -453,8 +453,8 @@ class AudioBridge:
             return None, None
         safe_prefix = re.sub(r"[^0-9A-Za-z_-]", "", str(source_prefix or ""))[:16]
         stem = f"bridge_{safe_prefix}_{safe_id}" if safe_prefix else f"bridge_{safe_id}"
-        cache_path = os.path.join(self._cache_dir, f"{stem}.ogg")
-        part_path = os.path.join(self._cache_dir, f"{stem}_{secrets.token_hex(4)}.ogg.part")
+        cache_path = os.path.join(self._cache_dir, f"{stem}.mp3")
+        part_path = os.path.join(self._cache_dir, f"{stem}_{secrets.token_hex(4)}.mp3.part")
         return cache_path, part_path
 
     def _build_ffmpeg_args(
@@ -505,12 +505,11 @@ class AudioBridge:
         args.extend([
             "-i", stream_url,
             "-vn", "-sn", "-dn",
-            "-c:a", "libopus",
-            "-b:a", "128k",
+            "-c:a", "libmp3lame",
+            "-b:a", "192k",
             "-ar", "48000",
             "-ac", "2",
-            "-flush_packets", "1",
-            "-f", "ogg",
+            "-f", "mp3",
             "pipe:1",
         ])
         return args
@@ -520,7 +519,10 @@ class AudioBridge:
 
     async def _handle_stream(self, request: web.Request) -> web.StreamResponse:
         raw_token = request.match_info.get("token", "")
-        token = raw_token[:-4] if raw_token.endswith(".ogg") else raw_token
+        if raw_token.endswith((".mp3", ".ogg")):
+            token = raw_token[:-4]
+        else:
+            token = raw_token
         entry = self._tokens.get(token)
         if not entry or (time.monotonic() - entry["created_at"]) > self.token_ttl:
             self._tokens.pop(token, None)
@@ -537,12 +539,12 @@ class AudioBridge:
             cache_path, part_path = self._get_cache_paths(entry.get("track_id"), entry.get("source_prefix", ""))
 
         if cache_path and os.path.isfile(cache_path) and os.path.getsize(cache_path) > 4096:
-            return web.FileResponse(cache_path, headers={"Content-Type": "audio/ogg"})
+            return web.FileResponse(cache_path, headers={"Content-Type": "audio/mpeg"})
 
         if request.method == "HEAD":
             return web.Response(
                 status=200,
-                headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store", "Accept-Ranges": "none"},
+                headers={"Content-Type": "audio/mpeg", "Cache-Control": "no-store", "Accept-Ranges": "none"},
             )
 
         try:
@@ -594,7 +596,7 @@ class AudioBridge:
 
             resp = web.StreamResponse(
                 status=200,
-                headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store", "Accept-Ranges": "none"},
+                headers={"Content-Type": "audio/mpeg", "Cache-Control": "no-store", "Accept-Ranges": "none"},
             )
             await resp.prepare(request)
 
