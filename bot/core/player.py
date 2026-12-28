@@ -3023,9 +3023,9 @@ class GuildPlayer:
                             next_item.get("title"),
                             self.guild_id,
                         )
-                        if self.text_channel and not next_item.get("_is_autoplay"):
+                        if self.current_text_channel and not next_item.get("_is_autoplay"):
                             try:
-                                guild_obj = getattr(self.text_channel, "guild", None) or (self.bot.get_guild(self.guild_id) if hasattr(self.bot, "get_guild") else None)
+                                guild_obj = getattr(self.current_text_channel, "guild", None) or (self.bot.get_guild(self.guild_id) if hasattr(self.bot, "get_guild") else None)
                                 loc = self.bot.get_guild_locale(guild_obj) if hasattr(self.bot, "get_guild_locale") else "zh_TW"
                                 fail_title = str(next_item.get("title") or next_item.get("search_query") or "Unknown")[:120]
                                 fail_msgs = {
@@ -3034,7 +3034,7 @@ class GuildPlayer:
                                     "ja_JP": f"⚠️ 「{fail_title}」を読み込めなかったためスキップしました。",
                                     "en_US": f"⚠️ Failed to load **{fail_title}**; skipped.",
                                 }
-                                await self.text_channel.send(fail_msgs.get(loc, fail_msgs["en_US"]))
+                                await self.current_text_channel.send(fail_msgs.get(loc, fail_msgs["en_US"]))
                             except Exception:
                                 pass
                         self._consecutive_lavalink_failures = getattr(self, "_consecutive_lavalink_failures", 0) + 1

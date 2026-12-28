@@ -51,16 +51,22 @@ plugins:
     allowDirectVideoIds: true
     allowDirectPlaylistIds: true
     clients:
+      # - TV  # Uncomment when enabling OAuth below (only the TV client uses OAuth)
       - MUSIC
       - WEB
       - WEBEMBEDDED
     clientOptions:
       WEB:
         playback: false
+    # Optional OAuth setup (use a throwaway account; also set LAVALINK_YT_DIRECT_HTTP=0 in .env):
+    # 1. Uncomment `- TV` above, set `enabled: true` and `skipInitialization: false`
+    # 2. Keep `refreshToken` commented out for the first login and restart Lavalink
+    # 3. Complete the device-code login printed in Lavalink logs
+    # 4. Paste the printed token into `refreshToken` below and set `skipInitialization: true`
     oauth:
       enabled: false
       skipInitialization: true
-      refreshToken: "YOUR_YOUTUBE_OAUTH_REFRESH_TOKEN"
+      # refreshToken: ""
 
 logging:
   file:
