@@ -2154,24 +2154,37 @@ class GuildPlayer:
         if playable is None:
             if hasattr(self.resolver, "evict_direct_pools"):
                 self.resolver.evict_direct_pools()
+
+            def _extract_yt_client(url: str) -> str:
+                m = re.search(r"[?&]c=([^&]+)", url or "")
+                return m.group(1).upper() if m else ""
+
             tried_urls = {stream_url} if stream_url else set()
+            tried_clients = {_extract_yt_client(stream_url)} - {""}
 
             alt_meta = await self.resolver.get_youtube_direct_stream(
                 yt_url, force_refresh=True, prefer_alt_client=not prefer_alt_client
             )
             if alt_meta and alt_meta.get("stream_url"):
-                tried_urls.add(alt_meta["stream_url"])
-                alt_playable, alt_bridge, alt_url, alt_applied = await _try_load_stream(
-                    alt_meta, effective_prefer_bridge
-                )
-                if alt_playable is not None:
-                    stream_meta = alt_meta
-                    playable = alt_playable
-                    used_bridge = alt_bridge
-                    stream_url = alt_url
-                    bridge_applied_offset = alt_applied
+                alt_stream_url = alt_meta["stream_url"]
+                alt_client = _extract_yt_client(alt_stream_url)
+                tried_urls.add(alt_stream_url)
+                if not allow_bridge and alt_client and alt_client in tried_clients:
+                    pass
+                else:
+                    if alt_client:
+                        tried_clients.add(alt_client)
+                    alt_playable, alt_bridge, alt_url, alt_applied = await _try_load_stream(
+                        alt_meta, effective_prefer_bridge
+                    )
+                    if alt_playable is not None:
+                        stream_meta = alt_meta
+                        playable = alt_playable
+                        used_bridge = alt_bridge
+                        stream_url = alt_url
+                        bridge_applied_offset = alt_applied
 
-            if playable is None:
+            if playable is None and not (not allow_bridge and "WEB_EMBEDDED_PLAYER" in tried_clients):
                 try:
                     pot_meta = await self.resolver.get_youtube_direct_stream(
                         yt_url, force_refresh=True, prefer_alt_client=True, force_pot_client=True

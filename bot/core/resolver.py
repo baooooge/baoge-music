@@ -3560,7 +3560,7 @@ class UniversalResolver:
                 ]
             elif prefer_alt_client:
                 strategies = [
-                    s for s in (android_strategy, pot_strategy, cookie_strategy)
+                    s for s in (pot_strategy, fast_default_strategy, cookie_strategy, android_strategy)
                     if s is not None
                 ]
             elif cookie_strategy is not None and (
@@ -3613,7 +3613,7 @@ class UniversalResolver:
                     else:
                         saw_bot_on_cookieless = True
                 if cand is not None:
-                    if used_cookie and (cookieless_failed or saw_bot_on_cookieless):
+                    if used_cookie and saw_bot_on_cookieless and not prefer_alt_client and not force_pot_client:
                         self._prefer_cookie_direct_until = time.time() + 1800
                     elif strat_pool_key == "pot" and fast_failed and saw_bot_on_cookieless:
                         self._prefer_pot_direct_until = time.time() + 1800
