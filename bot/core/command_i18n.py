@@ -389,4 +389,7 @@ class CommandTranslator(app_commands.Translator):
         table = COMMAND_LOCALIZATIONS.get(key)
         if not table:
             return None
-        return table.get(locale)
+        val = table.get(locale)
+        if val is None and str(locale).lower() == "zh-hk":
+            val = table.get(discord.Locale.taiwan_chinese)
+        return val

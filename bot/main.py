@@ -136,8 +136,8 @@ def _env_int(name: str, default: int = 0) -> int:
         return default
 
 
-SUPPORT_GUILD_ID = _env_int("SUPPORT_GUILD_ID", 1039860460389941338)
-ALERT_CHANNEL_ID = _env_int("ALERT_CHANNEL_ID", 1473748279627092094)
+SUPPORT_GUILD_ID = _env_int("SUPPORT_GUILD_ID", 0)
+ALERT_CHANNEL_ID = _env_int("ALERT_CHANNEL_ID", 0)
 SUPPORT_INVITE_URL = os.getenv("SUPPORT_INVITE_URL", "https://discord.com/invite/92BB9zGRmS")
 OFFICIAL_WEBSITE_URL = os.getenv("OFFICIAL_WEBSITE_URL", "https://musicbot.bybaoge.com/")
 DONATE_URL = os.getenv("DONATE_URL", "https://donate.bybaoge.com/")
@@ -547,9 +547,12 @@ class MusicBot(commands.Bot):
         await super().on_command_error(ctx, error)
 
     def _setup_resolver_alert(self, resolver_instance):
-        resolver_instance.alert_callback = lambda msg: self.loop.call_soon_threadsafe(
+        alert_fn = lambda msg: self.loop.call_soon_threadsafe(
             lambda: asyncio.create_task(self.send_system_alert(msg))
         )
+        resolver_instance.alert_callback = alert_fn
+        if getattr(self, "pot_manager", None) is not None:
+            self.pot_manager.alert_callback = alert_fn
 
     async def send_system_alert(self, message: str):
         if not SUPPORT_GUILD_ID or not ALERT_CHANNEL_ID:
@@ -1206,6 +1209,12 @@ class MusicBot(commands.Bot):
         )
         if standby is not None and standby is not dead_node:
             asyncio.create_task(self._failover_players_from_node(dead_node, standby))
+        else:
+            asyncio.create_task(
+                self.send_system_alert(
+                    f"Lavalink Alert: Node `[{nid}]` disconnected and no standby node is available."
+                )
+            )
 
     async def _recover_disconnected_players_to_node(self, target_node):
         if wavelink is None or target_node is None:

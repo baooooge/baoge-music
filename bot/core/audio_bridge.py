@@ -4,6 +4,7 @@ import sys
 import math
 import time
 import hmac
+import socket
 import base64
 import struct
 import asyncio
@@ -349,6 +350,28 @@ class AudioBridge:
         if "." not in host or host.endswith((".local", ".internal", ".localhost")):
             raise ValueError(f"Forbidden non-public domain host: {host}")
 
+    async def _validate_stream_url_async(self, stream_url: str, has_proxy: bool = False) -> None:
+        self._validate_stream_url(stream_url)
+        if has_proxy:
+            return
+        parsed = urlparse(str(stream_url or "").strip())
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        try:
+            ipaddress.ip_address(host)
+            return
+        except ValueError:
+            pass
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        if not infos:
+            raise ValueError(f"Unable to resolve stream host: {host}")
+        for info in infos:
+            addr = info[4][0]
+            ip = ipaddress.ip_address(addr)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+                raise ValueError(f"Forbidden resolved stream IP: {addr}")
+
     @staticmethod
     def _sanitize_start_seconds(start_seconds: Any) -> float:
         try:
@@ -549,6 +572,7 @@ class AudioBridge:
 
         try:
             effective_proxy = await self._resolve_ffmpeg_http_proxy(entry.get("proxy_url"))
+            await self._validate_stream_url_async(stream_url, has_proxy=bool(effective_proxy))
             args = self._build_ffmpeg_args(
                 stream_url,
                 entry["http_headers"],

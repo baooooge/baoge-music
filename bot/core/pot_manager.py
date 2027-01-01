@@ -33,6 +33,8 @@ class PotTokenManager:
         self._next_refresh_at: float = 0.0
         self._warned_unreachable: bool = False
         self._pushed_node_uris: set[str] = set()
+        self.alert_callback = None
+        self._consecutive_failures: int = 0
         self._refresh_config()
 
     def _refresh_config(self) -> None:
@@ -103,12 +105,16 @@ class PotTokenManager:
             "Content-Type": "application/json",
             "User-Agent": _USER_AGENT,
         }
-        async with session.post(
-            url,
-            json=payload,
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=8.0),
-        ) as resp:
+        yt_proxy = os.getenv("YT_PROXY", "").strip()
+        proxy_arg = yt_proxy if yt_proxy.startswith(("http://", "https://")) else None
+        post_kwargs: Dict[str, Any] = {
+            "json": payload,
+            "headers": headers,
+            "timeout": aiohttp.ClientTimeout(total=8.0),
+        }
+        if proxy_arg:
+            post_kwargs["proxy"] = proxy_arg
+        async with session.post(url, **post_kwargs) as resp:
             if resp.status != 200:
                 logger.warning("[PoToken] visitor_id endpoint returned HTTP %s", resp.status)
                 return None
@@ -119,35 +125,43 @@ class PotTokenManager:
         logger.warning("[PoToken] visitor_id response missing visitorData")
         return None
 
-    async def _fetch_pot_from_provider(
-        self,
-        session: aiohttp.ClientSession,
-        visitor_data: str,
-    ) -> Optional[Dict[str, Any]]:
+    def _record_refresh_failure(self) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures == 3 and self.alert_callback:
+            try:
+                self.alert_callback(
+                    "PoToken Alert: Failed to refresh PoToken 3 consecutive times. Check bgutil-provider."
+                )
+            except Exception:
+                pass
+
+    async def _ping_provider(self, session: aiohttp.ClientSession) -> bool:
         ping_url = f"{self.provider_url}/ping"
         try:
             async with session.get(
                 ping_url,
                 timeout=aiohttp.ClientTimeout(total=3.0),
             ) as resp:
-                if resp.status != 200:
-                    if not self._warned_unreachable:
-                        self._warned_unreachable = True
-                        logger.info(
-                            "[PoToken] Provider not reachable at %s; running without PoToken (non-fatal).",
-                            self.provider_url,
-                        )
-                    return None
+                if resp.status == 200:
+                    self._warned_unreachable = False
+                    return True
         except Exception:
-            if not self._warned_unreachable:
-                self._warned_unreachable = True
-                logger.info(
-                    "[PoToken] Provider not reachable at %s; running without PoToken (non-fatal).",
-                    self.provider_url,
-                )
-            return None
+            pass
+        if not self._warned_unreachable:
+            self._warned_unreachable = True
+            logger.info(
+                "[PoToken] Provider not reachable at %s; running without PoToken (non-fatal).",
+                self.provider_url,
+            )
+        return False
 
-        self._warned_unreachable = False
+    async def _fetch_pot_from_provider(
+        self,
+        session: aiohttp.ClientSession,
+        visitor_data: str,
+    ) -> Optional[Dict[str, Any]]:
+        if not await self._ping_provider(session):
+            return None
         pot_url = f"{self.provider_url}/get_pot"
         async with session.post(
             pot_url,
@@ -261,12 +275,18 @@ class PotTokenManager:
 
             try:
                 async with aiohttp.ClientSession() as session:
+                    if not await self._ping_provider(session):
+                        self._record_refresh_failure()
+                        return False
+
                     visitor_data = await self._fetch_visitor_data(session)
                     if not visitor_data:
+                        self._record_refresh_failure()
                         return False
 
                     pot_data = await self._fetch_pot_from_provider(session, visitor_data)
                     if not pot_data:
+                        self._record_refresh_failure()
                         return False
 
                     pushed = await self._push_to_lavalink(
@@ -275,9 +295,11 @@ class PotTokenManager:
                         pot_data["visitorData"],
                     )
                     if not pushed:
+                        self._record_refresh_failure()
                         return False
 
                 done_at = time.time()
+                self._consecutive_failures = 0
                 self._last_success_at = done_at
                 self._last_pushed_at = done_at
 
@@ -298,6 +320,7 @@ class PotTokenManager:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                self._record_refresh_failure()
                 logger.warning("[PoToken] Refresh failed (non-fatal): %s", type(e).__name__)
                 return False
 

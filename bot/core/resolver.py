@@ -2874,16 +2874,6 @@ class UniversalResolver:
 
         return score
 
-    @staticmethod
-    def _parse_iso8601_duration(dur: str) -> int:
-        if not dur or not isinstance(dur, str):
-            return 0
-        m = re.match(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$", dur.strip())
-        if not m:
-            return 0
-        days, hours, mins, secs = (int(x) if x else 0 for x in m.groups())
-        return days * 86400 + hours * 3600 + mins * 60 + secs
-
     async def _fetch_youtube_api_videos(self, video_ids: List[str]) -> Dict[str, Dict[str, Any]]:
         if not self.youtube_api_key or not video_ids:
             return {}
@@ -4002,7 +3992,7 @@ class UniversalResolver:
                 except Exception:
                     pass
 
-            if not stream_url or (stream_url.startswith(("http://", "https://")) and not await self._is_safe_public_url(stream_url)):
+            if not stream_url or not stream_url.startswith(("http://", "https://")) or not await self._is_safe_public_url(stream_url):
                 if not fut.done():
                     fut.set_result(None)
                 return None
@@ -4235,7 +4225,7 @@ class UniversalResolver:
                     formats = [f for f in entry.get("formats", []) if f.get("acodec") != "none"]
                     if formats:
                         stream_url = formats[-1].get("url")
-                if stream_url and (not stream_url.startswith(("http://", "https://")) or await self._is_safe_public_url(stream_url)):
+                if stream_url and stream_url.startswith(("http://", "https://")) and await self._is_safe_public_url(stream_url):
                     http_headers = entry.get("http_headers", {})
                     user_agent = http_headers.get("User-Agent") or self.headers["User-Agent"]
                     hdr_opt = _format_ffmpeg_headers_opt({"User-Agent": user_agent})

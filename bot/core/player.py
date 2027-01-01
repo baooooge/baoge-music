@@ -1614,6 +1614,7 @@ class GuildPlayer:
                         was_paused = self.vc_is_paused()
                         play_filters = self._build_lavalink_filters()
                         self.is_restarting_stream = True
+                        prev_playable_id = self._active_playable_id
                         try:
                             self._active_playable_id = getattr(new_playable, "identifier", None)
                             await self.voice_client.play(
@@ -1623,6 +1624,9 @@ class GuildPlayer:
                                 paused=was_paused,
                                 filters=play_filters,
                             )
+                        except Exception:
+                            self._active_playable_id = prev_playable_id
+                            raise
                         finally:
                             self.is_restarting_stream = False
                         now_ts = time.time()
@@ -2897,7 +2901,7 @@ class GuildPlayer:
                     rec = await self.resolver.get_autoplay_recommendation(seed_info, hist_ids)
                     if rec:
                         self._consecutive_autoplay_empty = 0
-                        rec["requester_id"] = self.bot.user.id
+                        rec["requester_id"] = getattr(getattr(self.bot, "user", None), "id", None)
                         ap_names = {
                             "zh_TW": "自動推薦續播",
                             "zh_CN": "自动推荐续播",
@@ -3579,14 +3583,19 @@ class GuildPlayer:
             if not self.panel_message or not self.current:
                 return
             now = time.time()
-            if not force and (now - self.last_panel_update < 4.0):
+            elapsed_since = now - self.last_panel_update
+            if not force and elapsed_since < 4.0:
                 return
-            self.last_panel_update = now
+            if force and elapsed_since < 0.75:
+                await asyncio.sleep(0.75 - elapsed_since)
+                if not self.panel_message or not self.current:
+                    return
             embed = self._build_embed()
             old_view = self.panel_view
             new_view = PlayerControls(self)
             try:
                 await self.panel_message.edit(embed=embed, view=new_view)
+                self.last_panel_update = time.time()
                 self.panel_view = new_view
                 if old_view and not old_view.is_finished():
                     try:

@@ -126,6 +126,7 @@ class MockTextChannel:
 
 class MockMessage:
     def __init__(self, channel, embed=None):
+        self.id = id(self)
         self.channel = channel
         self.embed = embed
 
@@ -183,6 +184,9 @@ class MockInteractionResponse:
         self.deferred = False
         self.sent_messages = []
 
+    def is_done(self) -> bool:
+        return self.deferred or bool(self.sent_messages)
+
     async def defer(self, *args, **kwargs):
         self.deferred = True
 
@@ -229,7 +233,7 @@ async def run_single_pass(pass_number: int, guild_count: int = 300) -> Dict[str,
     support_guild = MockGuild(SUPPORT_GUILD_ID, "Support Guild")
     bot._connection._guilds[SUPPORT_GUILD_ID] = support_guild
 
-    async def _mock_resolve_batch(query: str):
+    async def _mock_resolve_batch(query: str, preload_stream: bool = True):
         await asyncio.sleep(0.002)
         return [{
             "id": f"track_{hash(query) % 10000}",
@@ -271,7 +275,7 @@ async def run_single_pass(pass_number: int, guild_count: int = 300) -> Dict[str,
     def _custom_reload(mod):
         m = orig_reload(mod)
         if getattr(mod, "__name__", "") == "core.resolver":
-            m.UniversalResolver.resolve_metadata_batch = lambda self, q: _mock_resolve_batch(q)
+            m.UniversalResolver.resolve_metadata_batch = lambda self, q, preload_stream=True: _mock_resolve_batch(q, preload_stream=preload_stream)
             m.UniversalResolver.get_live_stream = lambda self, q, expected_duration=0: _mock_get_live_stream(q, expected_duration=expected_duration)
             m.UniversalResolver.get_autoplay_recommendation = lambda self, c, h=None: _mock_autoplay(c, h)
         elif getattr(mod, "__name__", "") == "core.player":
@@ -279,7 +283,7 @@ async def run_single_pass(pass_number: int, guild_count: int = 300) -> Dict[str,
         return m
 
     importlib.reload = _custom_reload
-    core.resolver.UniversalResolver.resolve_metadata_batch = lambda self, q: _mock_resolve_batch(q)
+    core.resolver.UniversalResolver.resolve_metadata_batch = lambda self, q, preload_stream=True: _mock_resolve_batch(q, preload_stream=preload_stream)
     core.resolver.UniversalResolver.get_live_stream = lambda self, q, expected_duration=0: _mock_get_live_stream(q, expected_duration=expected_duration)
     core.resolver.UniversalResolver.get_autoplay_recommendation = lambda self, c, h=None: _mock_autoplay(c, h)
     core.player.SafeFFmpegPCMAudio = lambda *args, **kwargs: MockSilentAudioSource()
@@ -486,7 +490,7 @@ async def run_single_pass(pass_number: int, guild_count: int = 300) -> Dict[str,
         errors.append(f"Hot-reload failed: {reload_msg}")
     reload_duration = time.time() - reload_t0
 
-    core.resolver.UniversalResolver.resolve_metadata_batch = lambda self, q: _mock_resolve_batch(q)
+    core.resolver.UniversalResolver.resolve_metadata_batch = lambda self, q, preload_stream=True: _mock_resolve_batch(q, preload_stream=preload_stream)
     core.resolver.UniversalResolver.get_live_stream = lambda self, q, expected_duration=0: _mock_get_live_stream(q, expected_duration=expected_duration)
     core.resolver.UniversalResolver.get_autoplay_recommendation = lambda self, c, h=None: _mock_autoplay(c, h)
     core.player.SafeFFmpegPCMAudio = lambda *args, **kwargs: MockSilentAudioSource()
