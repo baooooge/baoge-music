@@ -1233,6 +1233,14 @@ class UniversalResolver:
             pass
         return None
 
+    @staticmethod
+    def _strip_artist_alias(artist: str) -> str:
+        raw = str(artist or "").strip()
+        if not raw:
+            return ""
+        stripped = re.sub(r"\s*[\(（][^)）]+[\)）]\s*$", "", raw).strip()
+        return stripped or raw
+
     async def _resolve_kkbox_api(self, url: str) -> List[Dict[str, Any]]:
         token = await self._get_kkbox_token()
         if not token:
@@ -1252,16 +1260,17 @@ class UniversalResolver:
             if not name:
                 return None
             artist = (((item.get("album") or {}).get("artist") or {}).get("name") or "").strip() or default_artist
+            clean_artist = self._strip_artist_alias(artist)
             exp_dur = _safe_to_duration_sec(item.get("duration"), is_ms=True)
             isrc = str(item.get("isrc") or "").strip()
-            q = f"{name} {artist}".strip() if artist else name
+            q = f"{name} {clean_artist}".strip() if clean_artist else name
             entry: Dict[str, Any] = {
                 "title": q,
                 "search_query": q,
                 "webpage_url": clean_url,
                 "expected_duration": exp_dur,
                 "track_name": name,
-                "artist_name": artist,
+                "artist_name": clean_artist,
             }
             if isrc:
                 entry["isrc"] = isrc
@@ -1397,7 +1406,7 @@ class UniversalResolver:
                             if isinstance(songlist, list) and songlist:
                                 for item in songlist:
                                     s_name = (item.get("song_name") or item.get("name") or "").strip()
-                                    a_name = (item.get("artist_name") or item.get("artist") or "").strip()
+                                    a_name = self._strip_artist_alias((item.get("artist_name") or item.get("artist") or "").strip())
                                     if s_name:
                                         q = f"{s_name} {a_name}".strip() if a_name else s_name
                                         if q and q not in [r["title"] for r in results]:
@@ -1407,7 +1416,7 @@ class UniversalResolver:
 
                             if "song_name" in feed_data:
                                 s_name = feed_data.get("song_name", "").strip()
-                                a_name = feed_data.get("artist_name", "").strip()
+                                a_name = self._strip_artist_alias(feed_data.get("artist_name", "").strip())
                                 if s_name:
                                     q = f"{s_name} {a_name}".strip() if a_name else s_name
                                     return [{"title": q, "search_query": q, "webpage_url": clean_url, "track_name": s_name, "artist_name": a_name}]
@@ -1428,7 +1437,7 @@ class UniversalResolver:
                                                     if not isinstance(it, dict):
                                                         continue
                                                     t_name = (it.get("name") or "").strip()
-                                                    t_art = (((it.get("album") or {}).get("artist") or {}).get("name") or "").strip()
+                                                    t_art = self._strip_artist_alias((((it.get("album") or {}).get("artist") or {}).get("name") or "").strip())
                                                     q = f"{t_name} {t_art}".strip() if t_art else t_name
                                                     if q and q not in [r["title"] for r in results]:
                                                         results.append({"title": q, "search_query": q, "webpage_url": clean_url, "track_name": t_name, "artist_name": t_art})
@@ -2958,8 +2967,20 @@ class UniversalResolver:
             if clean_track and clean_track == clean_t:
                 score += 2500
             if clean_artist:
+                base_artist = self._clean_title_for_comparison(self._strip_artist_alias(artist_name))
                 art_in_u = self._text_match_ratio(clean_artist, u_clean)
                 art_in_t = self._text_match_ratio(clean_artist, clean_t)
+                if base_artist and base_artist != clean_artist:
+                    art_in_u = max(art_in_u, self._text_match_ratio(base_artist, u_clean))
+                    art_in_t = max(art_in_t, self._text_match_ratio(base_artist, clean_t))
+                if art_in_u < 0.6 and any(sep in artist_name for sep in (",", "、", "&", "/")):
+                    for seg in re.split(r"\s*(?:,|、|&|/)\s*", self._strip_artist_alias(artist_name)):
+                        seg = seg.strip()
+                        if len(seg) >= 3:
+                            seg_clean = self._clean_title_for_comparison(seg)
+                            if seg_clean and self._text_match_ratio(seg_clean, u_clean) >= 0.8:
+                                art_in_u = max(art_in_u, 1.0)
+                                break
                 if art_in_u >= 0.6:
                     score += 5500
                 elif art_in_t >= 0.6:
