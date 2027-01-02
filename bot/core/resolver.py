@@ -143,6 +143,25 @@ _DIRECT_YDL_POOL_TTL = 1200.0
 
 class UniversalResolver:
     @staticmethod
+    def _is_yt_bot_or_rate_limit(err_msg: str) -> bool:
+        low = (err_msg or "").lower()
+        if not low:
+            return False
+        # Age-restricted videos say "Sign in to confirm your age" — NOT a bot/rate-limit block.
+        if "confirm your age" in low or "age-restricted" in low or "inappropriate for some users" in low:
+            return False
+        return any(k in low for k in (
+            "confirm you're not a bot",
+            "confirm you\u2019re not a bot",
+            "sign in to confirm you're not",
+            "sign in to confirm you\u2019re not",
+            "rate-limit",
+            "too many requests",
+            "http error 429",
+            " 429",
+        ))
+
+    @staticmethod
     def _parse_cookie_file(path: Optional[str]) -> tuple[Optional[str], int, bool, str]:
         if not path or not os.path.isfile(path):
             return None, 0, False, "file does not exist"
@@ -3096,7 +3115,7 @@ class UniversalResolver:
                 res_info, err_msg = await _run_step(lambda: _extract_initial(target_query, custom_playlistend))
                 if res_info is not None:
                     return res_info
-                is_bot_or_limit = any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"])
+                is_bot_or_limit = self._is_yt_bot_or_rate_limit(err_msg)
                 if is_bot_or_limit and had_cookie:
                     self._cookie_rate_limited_until = time.time() + 1800
                     self._emit_bot_alert("YouTube bot/rate-limit triggered. Falling back to cookieless extraction; check cookies.txt.")
@@ -3329,7 +3348,7 @@ class UniversalResolver:
             return results
         except Exception as e:
             err_str = str(e).lower()
-            if "confirm you're not a bot" in err_str or "sign in" in err_str:
+            if self._is_yt_bot_or_rate_limit(err_str):
                 self._emit_bot_alert("YouTube bot detection triggered (Sign in to confirm you're not a bot). Cookies may be missing or expired in cookies.txt.")
             return []
 
@@ -3559,10 +3578,23 @@ class UniversalResolver:
                     if s is not None
                 ]
             elif prefer_alt_client:
-                strategies = [
-                    s for s in (pot_strategy, fast_default_strategy, cookie_strategy, android_strategy)
-                    if s is not None
-                ]
+                cookie_or_pot_was_primary = (
+                    (cookie_strategy is not None and (
+                        getattr(self, "yt_cookies_first", False)
+                        or now < getattr(self, "_prefer_cookie_direct_until", 0.0)
+                    ))
+                    or (pot_strategy is not None and now < getattr(self, "_prefer_pot_direct_until", 0.0))
+                )
+                if cookie_or_pot_was_primary:
+                    strategies = [
+                        s for s in (fast_default_strategy, pot_strategy, cookie_strategy, android_strategy)
+                        if s is not None
+                    ]
+                else:
+                    strategies = [
+                        s for s in (pot_strategy, fast_default_strategy, cookie_strategy, android_strategy)
+                        if s is not None
+                    ]
             elif cookie_strategy is not None and (
                 getattr(self, "yt_cookies_first", False)
                 or now < getattr(self, "_prefer_cookie_direct_until", 0.0)
@@ -3605,7 +3637,7 @@ class UniversalResolver:
                     if not used_cookie:
                         cookieless_failed = True
                     continue
-                if err_msg and any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"]):
+                if err_msg and self._is_yt_bot_or_rate_limit(err_msg):
                     if used_cookie:
                         self._cookie_rate_limited_until = time.time() + 1800
                         self._prefer_cookie_direct_until = 0.0
@@ -3815,7 +3847,7 @@ class UniversalResolver:
                 had_cookie = self._has_active_cookies()
                 info, err_msg = await _run_stream_step(_extract_stream_initial)
                 if info is None and not is_bili:
-                    if had_cookie and any(k in err_msg for k in ["confirm you're not a bot", "sign in to confirm", "rate-limit", "too many requests", "429"]):
+                    if had_cookie and self._is_yt_bot_or_rate_limit(err_msg):
                         self._cookie_rate_limited_until = time.time() + 1800
                         self._emit_bot_alert("YouTube bot/rate-limit triggered. Falling back to cookieless stream extraction; check cookies.txt.")
                     if had_cookie:
@@ -4095,7 +4127,7 @@ class UniversalResolver:
             return dict(res_dict)
         except Exception as e:
             err_str = str(e)
-            if "confirm you're not a bot" in err_str.lower() or "sign in" in err_str.lower():
+            if self._is_yt_bot_or_rate_limit(err_str):
                 self._emit_bot_alert("YouTube bot detection triggered (Sign in to confirm you're not a bot). Cookies may be missing or expired in cookies.txt.")
             if not fut.done():
                 fut.set_result(None)
