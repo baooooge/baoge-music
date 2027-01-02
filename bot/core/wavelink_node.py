@@ -142,6 +142,8 @@ if wavelink is not None:
 
             try:
                 await asyncio.wait_for(player._dispatch_voice_update(), timeout=8.0)
+                if node._players.get(guild_id) is not player or not (getattr(player, "_voice_state", None) or {}).get("voice"):
+                    raise RuntimeError("Voice update rejected by standby node")
             except Exception:
                 if node._players.get(guild_id) is player:
                     node._players.pop(guild_id, None)

@@ -59,8 +59,8 @@ services:
       - LAVALINK_URI=http://lavalink:2333
       - LAVALINK_PASSWORD=${LAVALINK_PASSWORD:-youshallnotpass}
       - AUDIO_BRIDGE_HOST=0.0.0.0
-      - AUDIO_BRIDGE_PORT=8766
-      - AUDIO_BRIDGE_PUBLIC_URL=http://baoge-music-bot2:8766
+      - AUDIO_BRIDGE_PORT=${AUDIO_BRIDGE_PORT_BOT2:-8766}
+      - AUDIO_BRIDGE_PUBLIC_URL=${AUDIO_BRIDGE_PUBLIC_URL_BOT2:-http://baoge-music-bot2:${AUDIO_BRIDGE_PORT_BOT2:-8766}}
       - POT_ENABLED=true
       - POT_LAVALINK_PUSH_ENABLED=false
       - POT_PROVIDER_URL=http://bgutil-provider:4416

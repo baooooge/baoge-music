@@ -50,12 +50,13 @@ def _apply_instance_env_overrides() -> str:
     inst_key = inst_id.upper()
     if not os.getenv("BOT_ENV_FILE", "").strip():
         inst_token = os.getenv(f"DISCORD_TOKEN_{inst_key}", "").strip().strip("'\"")
-        if inst_token:
-            os.environ["DISCORD_TOKEN"] = inst_token
-    for base_var in ("AUDIO_BRIDGE_PORT", "BOT_REQUIRES_PREMIUM", "POT_LAVALINK_PUSH_ENABLED"):
+        os.environ["DISCORD_TOKEN"] = inst_token
+    for base_var in ("AUDIO_BRIDGE_PORT", "AUDIO_BRIDGE_PUBLIC_URL", "BOT_REQUIRES_PREMIUM", "POT_LAVALINK_PUSH_ENABLED"):
         inst_val = os.getenv(f"{base_var}_{inst_key}", "").strip().strip("'\"")
         if inst_val:
             os.environ[base_var] = inst_val
+    if not os.getenv(f"AUDIO_BRIDGE_PUBLIC_URL_{inst_key}", "").strip() and os.getenv(f"AUDIO_BRIDGE_PORT_{inst_key}", "").strip():
+        os.environ.pop("AUDIO_BRIDGE_PUBLIC_URL", None)
     return inst_id
 
 
@@ -642,6 +643,12 @@ class MusicBot(commands.Bot):
         ent = getattr(self, "entitlement_manager", None)
         if ent and getattr(ent, "_recon_task", None) and not ent._recon_task.done():
             ent._recon_task.cancel()
+        for p in list(getattr(self, "players", {}).values()):
+            t = getattr(p, "audio_task", None)
+            if t and not t.done():
+                t.cancel()
+            if hasattr(p, "stop_ticker"):
+                p.stop_ticker()
         if self.watcher_task and not self.watcher_task.done():
             self.watcher_task.cancel()
         if self.status_task and not self.status_task.done():
@@ -1132,14 +1139,16 @@ class MusicBot(commands.Bot):
                         asyncio.create_task(moved_gp.update_voice_channel_status(status_text, channel=after.channel))
 
         async def _disconnect_cb(guild: discord.Guild):
-            p = self.players.pop(guild.id, None)
+            p = self.players.get(guild.id)
             if p:
+                if self.players.get(guild.id) is p:
+                    self.players.pop(guild.id, None)
                 if hasattr(p, "clear_panel_buttons"):
                     await p.clear_panel_buttons()
                 p.stop_current()
                 await p.disconnect_voice()
                 p.destroy()
-            if guild.voice_client:
+            if self.players.get(guild.id) is None and guild.voice_client:
                 try:
                     await guild.voice_client.disconnect(force=True)
                 except Exception:
@@ -1348,10 +1357,11 @@ class MusicBot(commands.Bot):
                             wl_cls = self.wavelink_manager.make_player_cls(standby_node)
                             new_vc = await asyncio.wait_for(
                                 v_channel.connect(cls=wl_cls, self_deaf=True, timeout=10.0, reconnect=True),
-                                timeout=10.0,
+                                timeout=12.0,
                             )
                             gp.voice_client = new_vc
                         except Exception as exc:
+                            gp.voice_client = None
                             logging.getLogger("discord.player").warning(
                                 "[Lavalink] Standby failover connect failed in guild %s: %s",
                                 gid,
@@ -1645,7 +1655,7 @@ async def play(interaction: discord.Interaction, search: str):
             vc = interaction.guild.voice_client
             if vc and player.vc_is_connected(vc):
                 player.voice_client = vc
-                if vc.channel != voice_channel:
+                if vc.channel is not None and vc.channel != voice_channel:
                     listeners = [m for m in vc.channel.members if not m.bot]
                     if listeners:
                         raise RuntimeError("CHANNEL_OCCUPIED")
@@ -1666,7 +1676,7 @@ async def play(interaction: discord.Interaction, search: str):
                 vc = interaction.guild.voice_client
                 if vc and player.vc_is_connected(vc):
                     player.voice_client = vc
-                    if vc.channel != voice_channel:
+                    if vc.channel is not None and vc.channel != voice_channel:
                         listeners = [m for m in vc.channel.members if not m.bot]
                         if listeners:
                             raise RuntimeError("CHANNEL_OCCUPIED")
@@ -2100,12 +2110,13 @@ async def stop(interaction: discord.Interaction):
     await player.disconnect_voice()
     if bot.players.get(interaction.guild_id) is player:
         bot.players.pop(interaction.guild_id, None)
-    g_vc = interaction.guild.voice_client if interaction.guild else None
-    if g_vc:
-        try:
-            await g_vc.disconnect(force=True)
-        except Exception:
-            pass
+    if bot.players.get(interaction.guild_id) is None:
+        g_vc = interaction.guild.voice_client if interaction.guild else None
+        if g_vc:
+            try:
+                await g_vc.disconnect(force=True)
+            except Exception:
+                pass
 
 @bot.tree.command(name="queue", description=T("View the current playback queue", "cmd_queue"))
 @app_commands.guild_only()
@@ -2996,10 +3007,10 @@ async def restore_playback_state(bot_instance: commands.Bot, delay_interval: flo
                         wl_cls = wl_mgr.make_player_cls()
                         player.voice_client = await asyncio.wait_for(
                             v_channel.connect(cls=wl_cls, self_deaf=True, timeout=10.0, reconnect=True),
-                            timeout=10.0,
+                            timeout=12.0,
                         )
                     else:
-                        player.voice_client = await asyncio.wait_for(v_channel.connect(self_deaf=True, timeout=10.0), timeout=10.0)
+                        player.voice_client = await asyncio.wait_for(v_channel.connect(self_deaf=True, timeout=10.0), timeout=12.0)
             except Exception:
                 stale_vc = guild.voice_client
                 if stale_vc and not player.vc_is_connected(stale_vc):

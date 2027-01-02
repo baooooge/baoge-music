@@ -174,8 +174,8 @@ FILTER_LABELS = {
 
 DEFAULT_BEFORE_OPTS = (
     "-loglevel fatal -nostats -reconnect 1 -reconnect_streamed 1 "
-    "-reconnect_on_network_error 1 -reconnect_on_http_error 4xx,5xx "
-    "-reconnect_at_eof 1 -reconnect_delay_max 5 -probesize 512k -analyzeduration 100000 "
+    "-reconnect_on_network_error 1 -reconnect_on_http_error 5xx,429 "
+    "-reconnect_delay_max 5 -probesize 512k -analyzeduration 1500000 "
     "-fflags nobuffer+fastseek -flush_packets 1"
 )
 
@@ -1173,6 +1173,8 @@ class GuildPlayer:
         self.history.clear()
         self._pre_resolved_cache.clear()
         self.stop_current()
+        if hasattr(self, "stop_ticker"):
+            self.stop_ticker()
         task = self.audio_task
         self.audio_task = None
         try:
@@ -1597,23 +1599,71 @@ class GuildPlayer:
             if not self.vc_is_connected():
                 return False
             async with self._seek_lock:
+                cur = self.current
+                expected_token = self.stream_token
+                if not cur or not self.vc_is_connected():
+                    return False
                 if use_bridge_seek:
                     bridge = getattr(self.bot, "audio_bridge", None)
-                    raw_stream_url = str((self.current or {}).get("stream_url") or "")
+                    raw_stream_url = str(cur.get("stream_url") or "")
                     if not bridge or not bridge.is_running or not raw_stream_url.startswith(("http://", "https://")) or wavelink is None:
                         return False
                     try:
                         bridge_url = bridge.register_stream(
                             raw_stream_url,
-                            http_headers=dict(self.current.get("http_headers") or {}),
-                            track_id=self.current.get("id"),
+                            http_headers=dict(cur.get("http_headers") or {}),
+                            track_id=cur.get("id"),
                             is_live=False,
-                            source_prefix=str(self.current.get("_bridge_source_prefix") or "stream"),
-                            proxy_url=self.current.get("_bridge_proxy_url"),
+                            source_prefix=str(cur.get("_bridge_source_prefix") or "stream"),
+                            proxy_url=cur.get("_bridge_proxy_url"),
                             start_seconds=float(seconds),
                         )
-                        found = await wavelink.Playable.search(bridge_url, node=self._target_lavalink_node())
-                        cands = self._extract_lavalink_candidates(found)
+                        try:
+                            found = await wavelink.Playable.search(bridge_url, node=self._target_lavalink_node())
+                            cands = self._extract_lavalink_candidates(found)
+                        except Exception:
+                            cands = []
+                        if not cands:
+                            refreshed_meta = None
+                            web_u = str(cur.get("webpage_url") or "")
+                            sq_u = str((self.current_meta or {}).get("search_query") or web_u)
+                            cur_id = str(cur.get("id") or "")
+                            if web_u and ("youtube.com" in web_u or "youtu.be" in web_u):
+                                yt_refresh_u = web_u
+                            elif "googlevideo.com" in raw_stream_url.lower() and re.match(r"^[0-9A-Za-z_-]{11}$", cur_id):
+                                yt_refresh_u = f"https://www.youtube.com/watch?v={cur_id}"
+                            else:
+                                yt_refresh_u = ""
+                            if yt_refresh_u:
+                                refreshed_meta = await self.resolver.get_youtube_direct_stream(yt_refresh_u, force_refresh=True)
+                            elif sq_u:
+                                cache_k = self.resolver._normalize_stream_cache_key(sq_u)
+                                async with self.resolver._cache_lock:
+                                    self.resolver._stream_cache.pop(cache_k, None)
+                                refreshed_meta = await self.resolver.get_live_stream(sq_u)
+                            if self.stream_token != expected_token or self.current is not cur or not self.vc_is_connected():
+                                return False
+                            if refreshed_meta and refreshed_meta.get("stream_url"):
+                                raw_stream_url = refreshed_meta["stream_url"]
+                                new_hdrs = dict(refreshed_meta.get("http_headers") or cur.get("http_headers") or {})
+                                cur["stream_url"] = raw_stream_url
+                                cur["http_headers"] = new_hdrs
+                                bridge_url = bridge.register_stream(
+                                    raw_stream_url,
+                                    http_headers=new_hdrs,
+                                    track_id=cur.get("id") or refreshed_meta.get("id"),
+                                    is_live=False,
+                                    source_prefix=str(cur.get("_bridge_source_prefix") or "stream"),
+                                    proxy_url=cur.get("_bridge_proxy_url"),
+                                    start_seconds=float(seconds),
+                                )
+                                try:
+                                    found = await wavelink.Playable.search(bridge_url, node=self._target_lavalink_node())
+                                    cands = self._extract_lavalink_candidates(found)
+                                except Exception:
+                                    cands = []
+                        if self.stream_token != expected_token or self.current is not cur or not self.vc_is_connected():
+                            return False
                         if not cands:
                             return False
                         new_playable = cands[0]
@@ -1639,8 +1689,7 @@ class GuildPlayer:
                         self._bridge_time_offset = float(seconds)
                         self._pending_seek_pos = None
                         self._pending_seek_at = 0.0
-                        if self.current:
-                            self.current["start_offset"] = float(seconds)
+                        cur["start_offset"] = float(seconds)
                         self.track_start_time = now_ts - seconds
                         if was_paused:
                             self.pause_time = now_ts
@@ -1671,6 +1720,8 @@ class GuildPlayer:
             return False
 
         async with self._seek_lock:
+            if not self.voice_client or not self.current:
+                return False
             self.stream_token += 1
             curr_token = self.stream_token
             self.is_restarting_stream = True
@@ -1701,8 +1752,6 @@ class GuildPlayer:
                     clean_before = re.sub(r"-rw_timeout\s+\d+|-timeout\s+\d+", "", clean_before)
                     if "-reconnect_streamed 1" not in clean_before:
                         clean_before = f"{clean_before} -reconnect_streamed 1"
-                    if "-reconnect_at_eof 1" not in clean_before:
-                        clean_before = f"{clean_before} -reconnect_at_eof 1"
                     before_opts = f"{clean_before.strip()} -ss {seconds}"
 
                 try:
@@ -2449,11 +2498,19 @@ class GuildPlayer:
             )
             isrc_cands = self._extract_lavalink_candidates(isrc_res)
             if isrc_cands:
-                best_isrc, best_isrc_score = self._rank_lavalink_candidates(
-                    isrc_cands, sq, exp_dur, track_name, artist_name, is_ytm=True
+                isrc_upper = isrc.upper()
+                exact_isrc = next(
+                    (c for c in isrc_cands if str(getattr(c, "isrc", "") or "").strip().upper() == isrc_upper),
+                    None,
                 )
-                if best_isrc is not None and best_isrc_score >= 0:
-                    playable = best_isrc
+                if exact_isrc is not None:
+                    playable = exact_isrc
+                else:
+                    best_isrc, best_isrc_score = self._rank_lavalink_candidates(
+                        isrc_cands, sq, exp_dur, track_name, artist_name, is_ytm=True
+                    )
+                    if best_isrc is not None and best_isrc_score >= 0:
+                        playable = best_isrc
 
             if not playable:
                 best_cand = None
@@ -2544,6 +2601,7 @@ class GuildPlayer:
             if is_sc_url and (
                 not stream_meta
                 or not stream_meta.get("stream_url")
+                or bool(stream_meta.get("is_preview"))
                 or "/preview/" in str(stream_meta.get("stream_url") or "").lower()
             ):
                 sc_query = f"{track_name} {artist_name}".strip() or next_item.get("title") or ""
@@ -2609,18 +2667,24 @@ class GuildPlayer:
                             is_live_stream = bool(stream_meta.get("is_live", False))
                             bridge_start_off = float(next_item.get("start_offset") or stream_meta.get("start_offset") or 0.0)
                             effective_bridge_start = bridge_start_off if (not is_live_stream and bridge_start_off > 0.0) else 0.0
+                            ni_id = str(next_item.get("id") or "").strip()
+                            sm_id = str(stream_meta.get("id") or "").strip()
+                            bridge_track_id = ni_id if ("_p" in ni_id) else (sm_id or ni_id or None)
                             bridge_url = bridge.register_stream(
                                 raw_stream_url,
                                 http_headers=hdrs,
-                                track_id=stream_meta.get("id") or next_item.get("id"),
+                                track_id=bridge_track_id,
                                 is_live=is_live_stream,
                                 source_prefix=src_prefix,
                                 proxy_url=(yt_proxy if (yt_proxy and is_yt_raw) else None),
                                 start_seconds=effective_bridge_start,
                             )
-                            found = await wavelink.Playable.search(bridge_url, node=target_node)
-                            cands = self._extract_lavalink_candidates(found)
-                            playable = cands[0] if cands else None
+                            try:
+                                found = await wavelink.Playable.search(bridge_url, node=target_node)
+                                cands = self._extract_lavalink_candidates(found)
+                                playable = cands[0] if cands else None
+                            except Exception:
+                                playable = None
                             if playable is not None:
                                 used_bridge = True
                                 bridge_applied_offset = effective_bridge_start > 0.0
@@ -2636,10 +2700,12 @@ class GuildPlayer:
                                     retry_is_live = bool(retry_meta.get("is_live", False))
                                     retry_start_off = float(next_item.get("start_offset") or retry_meta.get("start_offset") or 0.0)
                                     retry_bridge_start = retry_start_off if (not retry_is_live and retry_start_off > 0.0) else 0.0
+                                    r_sm_id = str(retry_meta.get("id") or "").strip()
+                                    retry_track_id = ni_id if ("_p" in ni_id) else (r_sm_id or ni_id or None)
                                     retry_bridge_url = bridge.register_stream(
                                         retry_meta["stream_url"],
                                         http_headers=retry_meta.get("http_headers") or hdrs,
-                                        track_id=retry_meta.get("id") or next_item.get("id"),
+                                        track_id=retry_track_id,
                                         is_live=retry_is_live,
                                         source_prefix=src_prefix,
                                         start_seconds=retry_bridge_start,
@@ -2691,7 +2757,8 @@ class GuildPlayer:
                 )
                 return None
 
-        vid_id = (stream_meta or {}).get("id") or next_item.get("id") or getattr(playable, "identifier", None)
+        _ni_id_raw = str(next_item.get("id") or "").strip()
+        vid_id = _ni_id_raw if ("_p" in _ni_id_raw) else ((stream_meta or {}).get("id") or next_item.get("id") or getattr(playable, "identifier", None))
         dur_sec = _playable_duration_sec(playable, used_bridge=used_bridge) or _sanitize_duration_sec(
             (stream_meta or {}).get("duration") or next_item.get("duration")
         )
@@ -2748,7 +2815,13 @@ class GuildPlayer:
             offset = await self.resolver._fetch_sponsorblock_offset(vid_id)
             if offset < 3.0:
                 return
-            curr_stream = str((self.current or {}).get("stream_url") or "")
+            curr_snap = self.current or {}
+            if curr_snap.get("is_live", False):
+                return
+            curr_dur = _sanitize_duration_sec(curr_snap.get("duration"))
+            if curr_dur > 0 and offset >= (curr_dur - 5):
+                return
+            curr_stream = str(curr_snap.get("stream_url") or "")
             active_id = str(getattr(self, "_active_playable_id", "") or "")
             if "googlevideo.com" in curr_stream.lower() or "googlevideo.com" in active_id.lower():
                 return
@@ -3233,7 +3306,7 @@ class GuildPlayer:
                         vid_id_fb = (self.current or {}).get("id") or next_item.get("id") or ""
                         if fb_url and ("youtube.com" in fb_url or "youtu.be" in fb_url):
                             yt_fb_url = fb_url
-                        elif vid_id_fb and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id_fb)):
+                        elif (not fb_url or not fb_url.startswith(("http://", "https://"))) and vid_id_fb and re.match(r"^[0-9A-Za-z_-]{11}$", str(vid_id_fb)):
                             yt_fb_url = f"https://www.youtube.com/watch?v={vid_id_fb}"
                         else:
                             yt_fb_url = ""
@@ -3241,7 +3314,7 @@ class GuildPlayer:
                         is_yt_fb = bool(yt_fb_url)
                         is_302_http = "302" in exc_msg
                         retry_url = yt_fb_url or fb_url
-                        if retry_url and (is_yt_fb or is_302_http or was_stuck):
+                        if retry_url and (is_yt_fb or is_302_http or was_stuck or getattr(self, "_current_used_bridge", False)):
                             retry_num = next_item.get("_http_retry_count", 0) + 1
                             retry_item = dict(next_item)
                             if self.current:
@@ -3254,13 +3327,18 @@ class GuildPlayer:
                             retry_item["search_query"] = retry_url
                             if is_yt_fb:
                                 retry_item["_lavalink_http_fallback"] = True
+                                if not was_stuck:
+                                    retry_item["_prefer_alt_client"] = True
+                                    if hasattr(self.resolver, "evict_direct_pools"):
+                                        self.resolver.evict_direct_pools()
                             retry_item["_force_refresh_http"] = True
                             retry_item["_http_retry_count"] = retry_num
                             retry_item["_is_resumed_segment"] = True
+                            is_live_cur = bool((self.current or {}).get("is_live", False))
                             if was_stuck:
                                 retry_item["_prefer_bridge"] = True
                                 retry_item["_prefer_alt_client"] = True
-                                if retry_num >= 2:
+                                if retry_num >= 2 or is_live_cur:
                                     retry_item["start_offset"] = 0
                                     retry_item["_skip_sponsorblock"] = True
                                 else:
@@ -3282,10 +3360,10 @@ class GuildPlayer:
                                 elapsed = max(self.get_elapsed_seconds(), int(wall_elapsed))
                                 if is_302_http:
                                     retry_item["_prefer_bridge"] = True
-                                    if elapsed >= 3.0:
-                                        retry_item["start_offset"] = max(0, int(elapsed))
-                                elif elapsed >= 3.0:
+                                if not is_live_cur and elapsed >= 3.0:
                                     retry_item["start_offset"] = max(0, int(elapsed))
+                                elif is_live_cur:
+                                    retry_item["start_offset"] = 0
                             self._consecutive_lavalink_failures = max(0, getattr(self, "_consecutive_lavalink_failures", 1) - 1)
                             async with self.lock:
                                 self.queue.insert(0, retry_item)

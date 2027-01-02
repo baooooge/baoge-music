@@ -108,8 +108,8 @@ def _format_ffmpeg_headers_opt(headers_dict: Dict[str, Any]) -> str:
 
 DEFAULT_BEFORE_OPTS = (
     "-loglevel fatal -nostats -reconnect 1 -reconnect_streamed 1 "
-    "-reconnect_on_network_error 1 -reconnect_on_http_error 4xx,5xx "
-    "-reconnect_at_eof 1 -reconnect_delay_max 5 -probesize 512k -analyzeduration 100000 "
+    "-reconnect_on_network_error 1 -reconnect_on_http_error 5xx,429 "
+    "-reconnect_delay_max 5 -probesize 512k -analyzeduration 1500000 "
     "-fflags nobuffer+fastseek -flush_packets 1"
 )
 
@@ -901,7 +901,7 @@ class UniversalResolver:
         if not q or q.startswith(("http://", "https://")):
             return q
         if re.match(
-            r"^(?:www\.|m\.|music\.|open\.|play\.)?(?:bilibili\.com|b23\.tv|youtube\.com|youtu\.be|spotify\.com|spotify\.link|apple\.com|soundcloud\.com|on\.soundcloud\.com|streetvoice\.com|kkbox\.com)/",
+            r"^(?:www\.|m\.|music\.|open\.|play\.)?(?:bilibili\.com|b23\.tv|youtube\.com|youtu\.be|spotify\.com|spotify\.link|spotify\.app\.link|apple\.com|soundcloud\.com|on\.soundcloud\.com|streetvoice\.com|kkbox\.com)/",
             q,
             re.IGNORECASE,
         ):
@@ -940,7 +940,7 @@ class UniversalResolver:
                 res = await self._resolve_streetvoice(query)
             elif _url_host_matches(query, ("kkbox.com",)):
                 res = await self._resolve_kkbox(query)
-            elif _url_host_matches(query, ("open.spotify.com", "spotify.link", "spotify.app.link")):
+            elif _url_host_matches(query, ("spotify.com", "spotify.link", "spotify.app.link")):
                 res = await self._resolve_spotify(query)
             elif _url_host_matches(query, ("music.apple.com",)):
                 res = await self._resolve_apple_music(query)
@@ -1067,45 +1067,73 @@ class UniversalResolver:
         soup = await self._parse_html(html)
 
         if "/songs/album/" in clean_url or "/playlists/" in clean_url:
-            results = []
-            seen_ids = set()
-            song_links = soup.find_all("a", href=re.compile(r"/songs/(\d+)"))
-            for a in song_links:
-                href = a.get("href", "")
-                m = re.search(r"/songs/(\d+)", href)
-                if not m:
-                    continue
-                song_id = m.group(1)
-                if song_id in seen_ids:
-                    continue
-                seen_ids.add(song_id)
+            skip_zone_re = re.compile(r"sidebar|recommend|related|trending|popular|chart", re.I)
 
-                title = a.get_text().strip()
-                if not title:
-                    parent_row = a.find_parent(["tr", "li", "div"])
-                    if parent_row:
-                        title_el = parent_row.find(class_=re.compile(r"title|name", re.IGNORECASE))
-                        if title_el:
-                            title = title_el.get_text().strip()
+            def _extract_sv_links(root_el):
+                found_items = []
+                seen_ids = set()
+                for a in root_el.find_all("a", href=re.compile(r"/songs/(\d+)")):
+                    in_excluded = False
+                    for anc in a.parents:
+                        if anc is root_el:
+                            break
+                        if getattr(anc, "name", None) in ("nav", "header", "footer", "aside"):
+                            in_excluded = True
+                            break
+                        anc_cls = " ".join(anc.get("class") or []) if hasattr(anc, "get") else ""
+                        anc_id = str(anc.get("id") or "") if hasattr(anc, "get") else ""
+                        if skip_zone_re.search(anc_cls) or skip_zone_re.search(anc_id):
+                            in_excluded = True
+                            break
+                    if in_excluded:
+                        continue
+                    href = a.get("href", "")
+                    m = re.search(r"/songs/(\d+)", href)
+                    if not m:
+                        continue
+                    song_id = m.group(1)
+                    if song_id in seen_ids:
+                        continue
+                    seen_ids.add(song_id)
 
-                if not title:
-                    title = f"StreetVoice Track {song_id}"
+                    title = a.get_text().strip()
+                    if not title:
+                        parent_row = a.find_parent(["tr", "li", "div"])
+                        if parent_row:
+                            title_el = parent_row.find(class_=re.compile(r"title|name", re.IGNORECASE))
+                            if title_el:
+                                title = title_el.get_text().strip()
 
-                if href.startswith("/"):
-                    full_url = f"https://streetvoice.com{href}"
-                elif _url_host_matches(href, ("streetvoice.com",)):
-                    full_url = href
-                else:
-                    full_url = f"https://streetvoice.com/songs/{song_id}/"
-                results.append({
-                    "title": title,
-                    "search_query": full_url,
-                    "source_type": "streetvoice",
-                    "song_id": song_id,
-                    "webpage_url": full_url
-                })
-                if len(results) >= 100:
-                    break
+                    if not title:
+                        title = f"StreetVoice Track {song_id}"
+
+                    if href.startswith("/"):
+                        full_url = f"https://streetvoice.com{href}"
+                    elif _url_host_matches(href, ("streetvoice.com",)):
+                        full_url = href
+                    else:
+                        full_url = f"https://streetvoice.com/songs/{song_id}/"
+                    found_items.append({
+                        "title": title,
+                        "search_query": full_url,
+                        "source_type": "streetvoice",
+                        "id": song_id,
+                        "song_id": song_id,
+                        "webpage_url": full_url
+                    })
+                    if len(found_items) >= 100:
+                        break
+                return found_items
+
+            container = (
+                soup.find("main")
+                or soup.find(id=re.compile(r"content|album|playlist|track|song", re.I))
+                or soup.find(class_=re.compile(r"playlist|album|track-?list|song-?list", re.I))
+                or soup
+            )
+            results = _extract_sv_links(container)
+            if not results and container is not soup:
+                results = _extract_sv_links(soup)
             return results
 
         song_match = re.search(r"/songs/(\d+)", clean_url)
@@ -1166,6 +1194,7 @@ class UniversalResolver:
                 "title": cleaned_title,
                 "search_query": clean_url,
                 "source_type": "streetvoice",
+                "id": song_id,
                 "song_id": song_id,
                 "webpage_url": clean_url,
                 "duration": duration_sec,
@@ -1210,9 +1239,12 @@ class UniversalResolver:
             return []
         headers = {"Authorization": f"Bearer {token}"}
         clean_url = url.split("?")[0].rstrip("/")
+        terr_m = re.search(r"kkbox\.com/(tw|hk|jp|sg|my)/", clean_url, re.I)
+        terr = terr_m.group(1).upper() if terr_m else "TW"
         m_pl = re.search(r"/playlist/([a-zA-Z0-9_\-]+)", clean_url)
         m_album = re.search(r"/album/([a-zA-Z0-9_\-]+)", clean_url)
-        m_song = re.search(r"/song/([a-zA-Z0-9_\-]+)", clean_url)
+        m_artist = re.search(r"/artist/([a-zA-Z0-9_\-]+)", clean_url)
+        m_song = re.search(r"/(?:song|track)/([a-zA-Z0-9_\-]+)", clean_url)
         results = []
 
         def _build_kkbox_entry(item: Dict[str, Any], default_artist: str = "") -> Optional[Dict[str, Any]]:
@@ -1240,11 +1272,15 @@ class UniversalResolver:
             if m_pl:
                 p_id = m_pl.group(1)
                 api_urls = [
-                    f"https://api.kkbox.com/v1.1/shared-playlists/{p_id}/tracks?territory=TW&limit=100",
-                    f"https://api.kkbox.com/v1.1/featured-playlists/{p_id}/tracks?territory=TW&limit=100"
+                    f"https://api.kkbox.com/v1.1/shared-playlists/{p_id}/tracks?territory={terr}&limit=100",
+                    f"https://api.kkbox.com/v1.1/featured-playlists/{p_id}/tracks?territory={terr}&limit=100",
+                    f"https://api.kkbox.com/v1.1/charts/{p_id}/tracks?territory={terr}&limit=100",
                 ]
                 for a_url in api_urls:
                     async with session.get(a_url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                        if resp.status == 401:
+                            self._kkbox_token = None
+                            break
                         if resp.status == 200:
                             payload = await resp.json()
                             for item in (payload.get("data") or []):
@@ -1260,11 +1296,14 @@ class UniversalResolver:
 
                 async def _fetch_kkbox_json(u: str) -> Optional[Dict[str, Any]]:
                     async with session.get(u, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                        if r.status == 401:
+                            self._kkbox_token = None
+                            return None
                         return await r.json() if r.status == 200 else None
 
                 alb_meta, tracks_payload = await asyncio.gather(
-                    _fetch_kkbox_json(f"https://api.kkbox.com/v1.1/albums/{a_id}?territory=TW"),
-                    _fetch_kkbox_json(f"https://api.kkbox.com/v1.1/albums/{a_id}/tracks?territory=TW&limit=100"),
+                    _fetch_kkbox_json(f"https://api.kkbox.com/v1.1/albums/{a_id}?territory={terr}"),
+                    _fetch_kkbox_json(f"https://api.kkbox.com/v1.1/albums/{a_id}/tracks?territory={terr}&limit=100"),
                     return_exceptions=True,
                 )
                 album_artist = ""
@@ -1278,11 +1317,29 @@ class UniversalResolver:
                         if entry:
                             results.append(entry)
                     return results
+            elif m_artist:
+                art_id = m_artist.group(1)
+                api_url = f"https://api.kkbox.com/v1.1/artists/{art_id}/top-tracks?territory={terr}&limit=50"
+                async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    if resp.status == 401:
+                        self._kkbox_token = None
+                    elif resp.status == 200:
+                        payload = await resp.json()
+                        for item in (payload.get("data") or []):
+                            if not isinstance(item, dict):
+                                continue
+                            entry = _build_kkbox_entry(item)
+                            if entry:
+                                results.append(entry)
+                        if results:
+                            return results
             elif m_song:
                 s_id = m_song.group(1)
-                api_url = f"https://api.kkbox.com/v1.1/tracks/{s_id}?territory=TW"
+                api_url = f"https://api.kkbox.com/v1.1/tracks/{s_id}?territory={terr}"
                 async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    if resp.status == 200:
+                    if resp.status == 401:
+                        self._kkbox_token = None
+                    elif resp.status == 200:
                         item = await resp.json()
                         if isinstance(item, dict):
                             entry = _build_kkbox_entry(item)
@@ -1301,9 +1358,11 @@ class UniversalResolver:
         results = []
         session = await self.get_session()
 
+        terr_m = re.search(r"kkbox\.com/(tw|hk|jp|sg|my)/", clean_url, re.I)
+        terr = terr_m.group(1).upper() if terr_m else "TW"
         m_pl = re.search(r"/playlist/([a-zA-Z0-9_\-]+)", clean_url)
         m_album = re.search(r"/album/([a-zA-Z0-9_\-]+)", clean_url)
-        m_song = re.search(r"/song/([a-zA-Z0-9_\-]+)", clean_url)
+        m_song = re.search(r"/(?:song|track)/([a-zA-Z0-9_\-]+)", clean_url)
 
         item_id = None
         item_type = None
@@ -1318,7 +1377,8 @@ class UniversalResolver:
             item_type = "song"
 
         if item_id and item_type:
-            widget_url = f"https://widget.kkbox.com/v1/?id={item_id}&type={item_type}&terr=TW&lang=tc"
+            widget_lang = "ja" if terr == "JP" else ("en" if terr in ("SG", "MY") else "tc")
+            widget_url = f"https://widget.kkbox.com/v1/?id={item_id}&type={item_type}&terr={terr}&lang={widget_lang}"
             widget_headers = {
                 "User-Agent": self.headers["User-Agent"],
                 "Referer": "https://www.kkbox.com/"
@@ -1355,9 +1415,9 @@ class UniversalResolver:
                             token = feed.get("accessToken")
                             if token and item_type == "playlist":
                                 api_urls = [
-                                    f"https://api.kkbox.com/v1.1/featured-playlists/{item_id}/tracks?territory=TW&limit=100",
-                                    f"https://api.kkbox.com/v1.1/charts/{item_id}/tracks?territory=TW&limit=100",
-                                    f"https://api.kkbox.com/v1.1/shared-playlists/{item_id}/tracks?territory=TW&limit=100"
+                                    f"https://api.kkbox.com/v1.1/featured-playlists/{item_id}/tracks?territory={terr}&limit=100",
+                                    f"https://api.kkbox.com/v1.1/charts/{item_id}/tracks?territory={terr}&limit=100",
+                                    f"https://api.kkbox.com/v1.1/shared-playlists/{item_id}/tracks?territory={terr}&limit=100"
                                 ]
                                 for a_url in api_urls:
                                     try:
@@ -1564,7 +1624,9 @@ class UniversalResolver:
             if item_type in ("track", "episode"):
                 api_url = f"https://api.spotify.com/v1/{item_type}s/{item_id}"
                 async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                    if resp.status == 200:
+                    if resp.status == 401:
+                        self._spotify_token = None
+                    elif resp.status == 200:
                         data = await resp.json()
                         title = (data.get("name") or "").strip()
                         artists = [a.get("name", "") for a in data.get("artists", []) if a.get("name")]
@@ -1587,9 +1649,29 @@ class UniversalResolver:
             elif item_type == "album":
                 api_url = f"https://api.spotify.com/v1/albums/{item_id}"
                 async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                    if resp.status == 200:
+                    if resp.status == 401:
+                        self._spotify_token = None
+                    elif resp.status == 200:
                         data = await resp.json()
-                        track_items = data.get("tracks", {}).get("items", [])[:100]
+                        tracks_page = data.get("tracks") or {}
+                        track_items = list(tracks_page.get("items") or [])
+                        next_url = tracks_page.get("next")
+                        while next_url and len(track_items) < 100:
+                            if not _url_host_matches(str(next_url), ("api.spotify.com",)):
+                                break
+                            async with session.get(str(next_url), headers=headers, timeout=aiohttp.ClientTimeout(total=6)) as nresp:
+                                if nresp.status == 401:
+                                    self._spotify_token = None
+                                    break
+                                if nresp.status != 200:
+                                    break
+                                n_data = await nresp.json()
+                                more = n_data.get("items") or []
+                                if not more:
+                                    break
+                                track_items.extend(more)
+                                next_url = n_data.get("next")
+                        track_items = track_items[:100]
                         res = []
                         for t in track_items:
                             title = (t.get("name") or "").strip()
@@ -1613,7 +1695,9 @@ class UniversalResolver:
             elif item_type == "playlist":
                 api_url = f"https://api.spotify.com/v1/playlists/{item_id}/tracks?limit=100"
                 async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                    if resp.status == 200:
+                    if resp.status == 401:
+                        self._spotify_token = None
+                    elif resp.status == 200:
                         data = await resp.json()
                         track_items = data.get("items", [])[:100]
                         res = []
@@ -1642,7 +1726,9 @@ class UniversalResolver:
             elif item_type == "artist":
                 api_url = f"https://api.spotify.com/v1/artists/{item_id}/top-tracks?market=TW"
                 async with session.get(api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                    if resp.status == 200:
+                    if resp.status == 401:
+                        self._spotify_token = None
+                    elif resp.status == 200:
                         data = await resp.json()
                         track_items = data.get("tracks", [])[:100]
                         res = []
@@ -1675,9 +1761,17 @@ class UniversalResolver:
 
         if _url_host_matches(url, ("spotify.link", "spotify.app.link")) and await self._is_safe_public_url(url):
             try:
-                _, _, final_url = await self._safe_get_raw(url, timeout=6.0, max_redirects=5)
+                _, raw_body, final_url = await self._safe_get_raw(url, timeout=6.0, max_redirects=5)
                 if _url_host_matches(final_url, ("open.spotify.com", "spotify.com")):
                     clean_url = final_url.split("?")[0].strip()
+                elif raw_body:
+                    body_txt = raw_body.decode("utf-8", errors="ignore")
+                    m_sp = re.search(
+                        r"https://open\.spotify\.com/(?:intl-[a-zA-Z0-9_-]+/)?(?:track|album|playlist|artist|episode|show)/[a-zA-Z0-9]+",
+                        body_txt,
+                    )
+                    if m_sp:
+                        clean_url = m_sp.group(0).strip()
             except Exception:
                 pass
 
@@ -1871,8 +1965,22 @@ class UniversalResolver:
         unquoted_url = urllib.parse.unquote(url)
         target_id_m = re.search(r"[?&]i=(\d+)", unquoted_url)
         target_id = target_id_m.group(1) if target_id_m else None
-        country_m = re.search(r"music\.apple\.com/([a-z]{2})/", unquoted_url, re.I)
-        country = country_m.group(1).lower() if country_m else "us"
+        country_m = re.search(r"music\.apple\.com/([a-z]{2})(?:-([a-z]{2,4}))?/", unquoted_url, re.I)
+        if country_m:
+            c_lang = country_m.group(1).lower()
+            c_sub = (country_m.group(2) or "").lower()
+            if c_lang == "zh" and c_sub in ("hant", "tw"):
+                country = "tw"
+            elif c_lang == "zh" and c_sub in ("hk",):
+                country = "hk"
+            elif c_lang == "zh" and c_sub in ("hans", "cn"):
+                country = "cn"
+            elif c_sub and len(c_sub) == 2:
+                country = c_sub
+            else:
+                country = c_lang
+        else:
+            country = "us"
         album_m = re.search(r"/album/(?:[^/]+/)?(\d+)", unquoted_url)
         album_id = album_m.group(1) if album_m else None
         song_m = re.search(r"/song/(?:[^/]+/)?(\d+)", unquoted_url)
@@ -1882,7 +1990,7 @@ class UniversalResolver:
         if album_id or lookup_single_id:
             try:
                 if album_id:
-                    api_url = f"https://itunes.apple.com/lookup?id={album_id}&entity=song&country={country}"
+                    api_url = f"https://itunes.apple.com/lookup?id={album_id}&entity=song&country={country}&limit=200"
                 else:
                     api_url = f"https://itunes.apple.com/lookup?id={lookup_single_id}&country={country}"
                 api_status, api_raw, _ = await self._safe_get_raw(api_url, timeout=6.0)
@@ -1999,17 +2107,21 @@ class UniversalResolver:
                             art_name = (art_node.get("name") or "").strip()
 
                         dur_s = self._parse_iso8601_duration(node.get("duration", ""))
+                        isrc_val = str(node.get("isrcCode") or "").strip()
                         if s_name:
                             disp = f"{art_name} - {s_name}" if art_name else s_name
                             q = f"{art_name} {s_name}".strip() if art_name else s_name
-                            return [{
+                            entry_obj: Dict[str, Any] = {
                                 "title": disp,
                                 "search_query": q,
                                 "webpage_url": url,
                                 "expected_duration": dur_s,
                                 "track_name": s_name,
                                 "artist_name": art_name
-                            }]
+                            }
+                            if isrc_val:
+                                entry_obj["isrc"] = isrc_val
+                            return [entry_obj]
 
                     elif ntype in ("MusicAlbum", "MusicPlaylist"):
                         album_art_node = node.get("byArtist", [])
@@ -2038,11 +2150,16 @@ class UniversalResolver:
                                 tr_art = (tr_art_node.get("name") or "").strip()
 
                             tr_dur = self._parse_iso8601_duration(tr.get("duration", ""))
+                            tr_isrc = str(tr.get("isrcCode") or "").strip()
                             if not tr_art:
                                 tr_id = str(tr.get("id") or "").strip()
                                 if not tr_id.isdigit():
-                                    m_u = re.search(r"/(\d+)(?:\?|$)", tr_url)
-                                    tr_id = m_u.group(1) if m_u else ""
+                                    m_i = re.search(r"[?&]i=(\d+)", tr_url)
+                                    if m_i:
+                                        tr_id = m_i.group(1)
+                                    else:
+                                        m_u = re.search(r"/(\d+)(?:\?|$)", tr_url)
+                                        tr_id = m_u.group(1) if m_u else ""
                                 if tr_id:
                                     tr_art = ssd_artist_by_id.get(tr_id, "")
                                 if not tr_art and tr_name:
@@ -2058,6 +2175,8 @@ class UniversalResolver:
                                 "track_name": tr_name,
                                 "artist_name": final_art
                             }
+                            if tr_isrc:
+                                item_obj["isrc"] = tr_isrc
 
                             id_matched = bool(target_id and (
                                 str(tr.get("id", "")) == target_id
@@ -2124,36 +2243,82 @@ class UniversalResolver:
                         break
 
                 artist_tracks = []
+                selected_ssd_idx = None
+
+                def _extract_ssd_track(tr_obj: Dict[str, Any]) -> Optional[tuple]:
+                    t_title = (tr_obj.get("title") or tr_obj.get("name") or "").strip()
+                    if not t_title:
+                        return None
+                    raw_tid = str(tr_obj.get("id") or "").strip()
+                    t_id = ""
+                    cd = tr_obj.get("contentDescriptor")
+                    if isinstance(cd, dict):
+                        idents = cd.get("identifiers")
+                        if isinstance(idents, dict):
+                            adam_id = str(idents.get("storeAdamID") or "").strip()
+                            if adam_id.isdigit():
+                                t_id = adam_id
+                    if not t_id:
+                        m_tid = re.search(r"(?:^|-\s*)(\d{5,})$", raw_tid)
+                        t_id = m_tid.group(1) if m_tid else raw_tid
+                    t_artist = str(tr_obj.get("artistName") or "").strip()
+                    if not t_artist:
+                        sub_links = tr_obj.get("subtitleLinks") or []
+                        if isinstance(sub_links, list) and sub_links and isinstance(sub_links[0], dict):
+                            t_artist = str(sub_links[0].get("title") or "").strip()
+                    if not t_artist:
+                        t_artist = artist_name
+                    raw_dur = tr_obj.get("duration")
+                    dur_s = _safe_to_duration_sec(raw_dur, is_ms=isinstance(raw_dur, (int, float)) and raw_dur > 10000)
+                    disp = f"{t_artist} - {t_title}" if t_artist else t_title
+                    q = f"{t_artist} {t_title}".strip() if t_artist else t_title
+                    item_obj: Dict[str, Any] = {
+                        "title": disp,
+                        "search_query": q,
+                        "webpage_url": url,
+                        "track_name": t_title,
+                        "artist_name": t_artist,
+                    }
+                    if dur_s > 0:
+                        item_obj["expected_duration"] = dur_s
+                    return t_id, item_obj
+
                 for sec in sections:
                     if not isinstance(sec, dict):
                         continue
                     for it in (sec.get("items") or []):
                         if not isinstance(it, dict):
                             continue
-                        for tr in (it.get("tracks") or []):
-                            if not isinstance(tr, dict):
-                                continue
-                            t_title = (tr.get("title") or "").strip()
-                            t_id = str(tr.get("id", ""))
-                            if not t_title:
-                                continue
-
-                            t_artist = artist_name
-                            sub_links = tr.get("subtitleLinks", [])
-                            if not t_artist and sub_links:
-                                t_artist = sub_links[0].get("title", "")
-
-                            disp = f"{t_artist} - {t_title}" if t_artist else t_title
-                            q = f"{t_artist} {t_title}".strip() if t_artist else t_title
-                            item_obj = {"title": disp, "search_query": q, "webpage_url": url, "track_name": t_title, "artist_name": t_artist}
-
-                            if target_id and target_id == t_id:
-                                return [item_obj]
-
-                            if not target_id and item_obj not in artist_tracks:
-                                artist_tracks.append(item_obj)
+                        nested_tracks = it.get("tracks") or []
+                        if nested_tracks:
+                            for tr in nested_tracks:
+                                if not isinstance(tr, dict):
+                                    continue
+                                extracted = _extract_ssd_track(tr)
+                                if not extracted:
+                                    continue
+                                t_id, item_obj = extracted
+                                if target_id and target_id == t_id:
+                                    return [item_obj]
+                                if item_obj not in artist_tracks:
+                                    artist_tracks.append(item_obj)
+                        else:
+                            raw_it_id = str(it.get("id") or "")
+                            if raw_it_id.startswith("track-lockup") or (
+                                isinstance(it.get("duration"), (int, float)) and it.get("duration") > 0 and it.get("title")
+                            ):
+                                extracted = _extract_ssd_track(it)
+                                if not extracted:
+                                    continue
+                                t_id, item_obj = extracted
+                                if item_obj not in artist_tracks:
+                                    if target_id and target_id == t_id and selected_ssd_idx is None:
+                                        selected_ssd_idx = len(artist_tracks)
+                                    artist_tracks.append(item_obj)
 
                 if artist_tracks:
+                    if selected_ssd_idx is not None and 0 < selected_ssd_idx < len(artist_tracks):
+                        artist_tracks = artist_tracks[selected_ssd_idx:] + artist_tracks[:selected_ssd_idx]
                     return artist_tracks[:100]
             except Exception:
                 pass
@@ -2198,7 +2363,7 @@ class UniversalResolver:
                 if not s_url:
                     continue
                 m = re.search(r"/song/([^/]+)/", s_url)
-                slug = m.group(1) if m else ""
+                slug = urllib.parse.unquote(m.group(1)) if m else ""
                 clean_name = slug.replace("-", " ").title() if slug else "Track"
                 disp = f"{artist_name} - {clean_name}" if artist_name else clean_name
                 q = f"{artist_name} {clean_name}".strip() if artist_name else clean_name
@@ -2397,7 +2562,7 @@ class UniversalResolver:
                         return [{
                             "title": t_str,
                             "search_query": video_page_url,
-                            "id": bvid,
+                            "id": f"{bvid}_p{p_match.group(1)}" if (bvid and p_match) else bvid,
                             "duration": 0,
                             "uploader": u_name or "Bilibili",
                             "thumbnail": pic_url,
@@ -2410,6 +2575,7 @@ class UniversalResolver:
         opts = dict(self.ydl_opts_meta)
         opts.pop("proxy", None)
         opts["extract_flat"] = False
+        opts["playlistend"] = 100
         opts["http_headers"] = {
             **self.headers,
             "Referer": "https://www.bilibili.com/",
@@ -2426,10 +2592,42 @@ class UniversalResolver:
                     timeout=20.0,
                 )
             if info:
+                entries = info.get("entries")
+                if entries:
+                    expanded = []
+                    for e in list(entries)[:100]:
+                        if not isinstance(e, dict):
+                            continue
+                        e_url = e.get("webpage_url") or e.get("url") or ""
+                        if not e_url or not str(e_url).startswith(("http://", "https://")):
+                            e_id = str(e.get("id") or "").strip()
+                            if e_id.startswith("BV"):
+                                if "_p" in e_id:
+                                    base_bv, p_num = e_id.split("_p", 1)
+                                    e_url = f"https://www.bilibili.com/video/{base_bv}/?p={p_num}"
+                                else:
+                                    e_url = f"https://www.bilibili.com/video/{e_id}/"
+                            else:
+                                continue
+                        e_title = (e.get("title") or "").strip() or "Bilibili Track"
+                        expanded.append({
+                            "title": e_title,
+                            "search_query": str(e_url),
+                            "id": e.get("id") or None,
+                            "duration": int(e.get("duration") or 0),
+                            "uploader": (e.get("uploader") or info.get("uploader") or "").strip() or "Bilibili",
+                            "thumbnail": e.get("thumbnail") or info.get("thumbnail") or "",
+                            "webpage_url": str(e_url),
+                        })
+                    if expanded:
+                        return expanded
+                single_id = info.get("id") or bvid
+                if single_id and p_match and "_p" not in str(single_id):
+                    single_id = f"{single_id}_p{p_match.group(1)}"
                 return [{
                     "title": (info.get("title") or "").strip() or "Bilibili Track",
                     "search_query": video_page_url,
-                    "id": info.get("id") or bvid,
+                    "id": single_id,
                     "duration": int(info.get("duration") or 0),
                     "uploader": (info.get("uploader") or "").strip() or "Bilibili",
                     "thumbnail": info.get("thumbnail") or "",
@@ -2439,6 +2637,14 @@ class UniversalResolver:
             pass
 
         return []
+
+    @staticmethod
+    def _is_sc_preview_format(fmt_or_info: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(fmt_or_info, dict):
+            return False
+        u = str(fmt_or_info.get("url") or "").lower()
+        fid = str(fmt_or_info.get("format_id") or "").lower()
+        return ("/preview/" in u) or ("preview" in fid)
 
     async def _resolve_soundcloud(self, url: str) -> List[Dict[str, Any]]:
         target_url = url.strip()
@@ -2478,12 +2684,11 @@ class UniversalResolver:
             return t
 
         def _is_preview_only(info_obj: Dict[str, Any]) -> bool:
-            direct_u = str(info_obj.get("url") or "").lower()
-            if direct_u and "/preview/" in direct_u:
+            if self._is_sc_preview_format(info_obj):
                 return True
             fmts = info_obj.get("formats") or []
             if fmts:
-                has_full = any("/preview/" not in str(f.get("url") or "").lower() for f in fmts if f.get("url"))
+                has_full = any(not self._is_sc_preview_format(f) for f in fmts if f.get("url"))
                 if not has_full:
                     return True
             return False
@@ -2511,12 +2716,16 @@ class UniversalResolver:
                     for e in list(entries)[:100]:
                         if not e:
                             continue
+                        e_url = e.get("webpage_url") or e.get("url") or ""
                         e_title = (e.get("title") or "").strip()
+                        if not e_title and isinstance(e_url, str) and e_url.startswith("http") and _url_host_matches(e_url, ("soundcloud.com", "on.soundcloud.com")):
+                            segs = [s for s in urllib.parse.urlparse(e_url).path.split("/") if s]
+                            if segs:
+                                e_title = urllib.parse.unquote(segs[-1]).replace("-", " ").strip()
                         if not e_title:
                             continue
                         e_uploader = (e.get("uploader") or e.get("channel") or "").strip()
                         e_dur = int(e.get("duration") or 0)
-                        e_url = e.get("webpage_url") or e.get("url") or ""
                         if isinstance(e_url, str) and e_url.startswith("http") and "/preview/" not in e_url.lower():
                             e_sq = e_url
                         else:
@@ -2723,7 +2932,7 @@ class UniversalResolver:
         combined_q = f"{q} {self._normalize_cjk(track_name)} {self._normalize_cjk(artist_name)}".strip()
 
         clean_q = self._clean_title_for_comparison(q)
-        clean_t = self._clean_title_for_comparison(title)
+        clean_t = self._clean_title_for_comparison(title) or self._normalize_cjk(title)
 
         def _valid_token(tok: str) -> bool:
             return len(tok) > 1 or bool(re.search(r"[\u4e00-\u9fff]", tok))
@@ -2758,7 +2967,9 @@ class UniversalResolver:
                 else:
                     score -= 6000
         else:
-            q_parts = [p.strip() for p in re.split(r"\s+[-—/|]\s+|\s*[—/|]\s*", q) if p.strip()]
+            q_parts = [p.strip() for p in re.split(r"\s+[-—|]\s+|\s*[—|]\s*", q) if p.strip()]
+            if len(q_parts) < 2:
+                q_parts = [p.strip() for p in re.split(r"\s*/\s*", q) if p.strip()]
 
             if len(q_parts) >= 2:
                 p0 = self._clean_title_for_comparison(q_parts[0])
@@ -3491,6 +3702,23 @@ class UniversalResolver:
                 run_opts["logger"] = cap_logger
                 if use_cookie and self._cookie_text:
                     run_opts["cookiefile"] = io.StringIO(self._cookie_text)
+                def _pick_direct_url(res_obj: Optional[Dict[str, Any]]) -> Optional[str]:
+                    if not isinstance(res_obj, dict):
+                        return None
+                    top_u = res_obj.get("url")
+                    if top_u:
+                        return str(top_u)
+                    for key in ("requested_formats", "formats"):
+                        fmts = res_obj.get(key) or []
+                        a_fmts = [f for f in fmts if isinstance(f, dict) and f.get("acodec") != "none" and f.get("url")]
+                        if a_fmts:
+                            a_only = [f for f in a_fmts if f.get("vcodec") == "none"]
+                            chosen = (a_only or a_fmts)[-1]
+                            if not res_obj.get("http_headers") and chosen.get("http_headers"):
+                                res_obj["http_headers"] = dict(chosen["http_headers"])
+                            return str(chosen["url"])
+                    return None
+
                 if pool_key and not use_cookie:
                     ydl_inst, poolable = self._acquire_direct_ydl(pool_key, run_opts)
                     old_logger = ydl_inst.params.get("logger") if hasattr(ydl_inst, "params") else None
@@ -3502,7 +3730,9 @@ class UniversalResolver:
                         if res and "entries" in res and res["entries"]:
                             entries = [e for e in res["entries"] if e]
                             res = entries[0] if entries else None
-                        if res and res.get("url"):
+                        picked_u = _pick_direct_url(res)
+                        if res and picked_u:
+                            res["url"] = picked_u
                             return res, ""
                         had_error = True
                         return None, " ".join(cap_logger.errors).lower()
@@ -3519,7 +3749,9 @@ class UniversalResolver:
                     if res and "entries" in res and res["entries"]:
                         entries = [e for e in res["entries"] if e]
                         res = entries[0] if entries else None
-                    if res and res.get("url"):
+                    picked_u = _pick_direct_url(res)
+                    if res and picked_u:
+                        res["url"] = picked_u
                         return res, ""
                     return None, " ".join(cap_logger.errors).lower()
                 except Exception as ex:
@@ -3765,8 +3997,8 @@ class UniversalResolver:
         try:
             reconnect_flags = (
                 "-loglevel fatal -nostats -reconnect 1 -reconnect_streamed 1 "
-                "-reconnect_on_network_error 1 -reconnect_on_http_error 4xx,5xx "
-                "-reconnect_at_eof 1 -reconnect_delay_max 5 -probesize 512k -analyzeduration 100000"
+                "-reconnect_on_network_error 1 -reconnect_on_http_error 5xx,429 "
+                "-reconnect_delay_max 5 -probesize 512k -analyzeduration 1500000"
             )
 
             if _url_host_matches(clean_target, ("streetvoice.com",)):
@@ -4067,10 +4299,14 @@ class UniversalResolver:
                 return None
 
             raw_id = str(info.get("id") or "")
-            if re.match(r"^(?:[0-9A-Za-z_-]{11}|BV[0-9A-Za-z]{10})$", raw_id):
+            if re.match(r"^(?:[0-9A-Za-z_-]{11}|BV[0-9A-Za-z]{10}(?:_p\d+)?)$", raw_id):
                 video_id = raw_id
             else:
                 video_id = None
+            if is_bili and video_id and str(video_id).startswith("BV") and "_p" not in str(video_id):
+                p_q_match = re.search(r"[?&]p=(\d+)", clean_target)
+                if p_q_match:
+                    video_id = f"{video_id}_p{p_q_match.group(1)}"
 
             start_offset = 0.0
             stream_ext = str(info.get("extractor_key") or info.get("extractor") or "").lower()
@@ -4096,14 +4332,15 @@ class UniversalResolver:
 
             reconnect_flags = (
                 "-loglevel fatal -nostats -reconnect 1 -reconnect_streamed 1 "
-                "-reconnect_on_network_error 1 -reconnect_on_http_error 4xx,5xx "
-                "-reconnect_at_eof 1 -reconnect_delay_max 5 -probesize 512k -analyzeduration 100000 "
+                "-reconnect_on_network_error 1 -reconnect_on_http_error 5xx,429 "
+                "-reconnect_delay_max 5 -probesize 512k -analyzeduration 1500000 "
                 "-fflags nobuffer+fastseek -flush_packets 1"
             )
 
             sanitized_hdrs: Dict[str, Any] = {"User-Agent": user_agent}
             if is_bili:
-                bili_ref = f"https://www.bilibili.com/video/{video_id}/" if (video_id and str(video_id).startswith("BV")) else "https://www.bilibili.com/"
+                base_bvid = str(video_id).split("_p")[0] if (video_id and str(video_id).startswith("BV")) else ""
+                bili_ref = f"https://www.bilibili.com/video/{base_bvid}/" if base_bvid else "https://www.bilibili.com/"
                 sanitized_hdrs["Referer"] = bili_ref
                 sanitized_hdrs["Origin"] = "https://www.bilibili.com"
             elif ci_headers.get("referer"):
@@ -4140,6 +4377,13 @@ class UniversalResolver:
                 web_url = clean_target
 
             duration = int(info.get("duration") or 0)
+            is_sc_preview = (
+                (stream_ext.startswith("soundcloud") or _url_host_matches(web_url, ("soundcloud.com", "on.soundcloud.com")))
+                and (
+                    self._is_sc_preview_format(chosen_format)
+                    or self._is_sc_preview_format({"url": stream_url, "format_id": info.get("format_id")})
+                )
+            )
 
             res_dict = {
                 "id": video_id,
@@ -4150,9 +4394,10 @@ class UniversalResolver:
                 "webpage_url": web_url,
                 "stream_url": stream_url,
                 "is_live": False if duration > 0 else info.get("is_live", False),
+                "is_preview": bool(is_sc_preview),
                 "before_options": before_opts,
                 "start_offset": start_offset,
-                "http_headers": http_headers
+                "http_headers": sanitized_hdrs
             }
             async with self._cache_lock:
                 if len(self._stream_cache) > 2000:

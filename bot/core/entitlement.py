@@ -13,7 +13,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-DEFAULT_SUPPORT_GUILD_ID = 1039860460389941338
+DEFAULT_SUPPORT_GUILD_ID = 0
 DEFAULT_PATREON_ROLE_ID = 0
 PREMIUM_GUILDS_FILE = os.path.join(
     "/app/data" if os.path.exists("/app/data") else "data",
@@ -287,6 +287,7 @@ class EntitlementManager:
         if had_role and not has_role:
             await self.handle_patron_revocation(after.id)
         elif not had_role and has_role:
+            self._cache_gen[after.id] = self._cache_gen.get(after.id, 0) + 1
             self._cache[after.id] = (time.monotonic(), True)
 
     async def handle_member_remove(self, member: discord.Member):
