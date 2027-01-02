@@ -2107,8 +2107,20 @@ class GuildPlayer:
                 except Exception:
                     pass
 
+        def _is_large_webm_seek(s_meta: Optional[Dict[str, Any]]) -> bool:
+            if start_off < 25.0 or not s_meta or bool(s_meta.get("is_live", False)):
+                return False
+            u = str(s_meta.get("stream_url") or "").lower()
+            return (
+                "mime=audio%2fwebm" in u
+                or "mime=audio/webm" in u
+                or "itag=251" in u
+                or "itag=250" in u
+                or "itag=249" in u
+            )
+
         yt_proxy = getattr(self.resolver, "yt_proxy", "") or ""
-        effective_prefer_bridge = bool(prefer_bridge or yt_proxy)
+        effective_prefer_bridge = bool(prefer_bridge or yt_proxy or _is_large_webm_seek(stream_meta))
         if effective_prefer_bridge and not allow_bridge:
             return None
 
@@ -2119,8 +2131,9 @@ class GuildPlayer:
             loaded_playable = None
             loaded_bridge = False
             bridge_applied = False
+            force_bridge = use_bridge_only or _is_large_webm_seek(s_meta)
 
-            if not use_bridge_only and ".m3u8" not in s_url.lower():
+            if not force_bridge and ".m3u8" not in s_url.lower():
                 try:
                     found = await wavelink.Playable.search(s_url, node=self._target_lavalink_node())
                     cands = self._extract_lavalink_candidates(found)
@@ -2512,6 +2525,7 @@ class GuildPlayer:
             playable = best_cand
 
         used_bridge = False
+        bridge_applied_offset = False
         bridge_src_prefix = "stream"
         bridge_proxy_val = None
         if not playable:
@@ -2519,6 +2533,10 @@ class GuildPlayer:
                 "soundcloud.com" in sq.lower()
                 or "soundcloud.com" in str(next_item.get("webpage_url", "")).lower()
             )
+            if next_item.get("_force_refresh_http") and sq:
+                cache_k = self.resolver._normalize_stream_cache_key(sq)
+                async with self.resolver._cache_lock:
+                    self.resolver._stream_cache.pop(cache_k, None)
             stream_meta = await self.resolver.get_live_stream(
                 sq or next_item.get("title", ""),
                 expected_duration=exp_dur,
@@ -2588,19 +2606,24 @@ class GuildPlayer:
                                 src_prefix = "yt"
                             else:
                                 src_prefix = "stream"
+                            is_live_stream = bool(stream_meta.get("is_live", False))
+                            bridge_start_off = float(next_item.get("start_offset") or stream_meta.get("start_offset") or 0.0)
+                            effective_bridge_start = bridge_start_off if (not is_live_stream and bridge_start_off > 0.0) else 0.0
                             bridge_url = bridge.register_stream(
                                 raw_stream_url,
                                 http_headers=hdrs,
                                 track_id=stream_meta.get("id") or next_item.get("id"),
-                                is_live=bool(stream_meta.get("is_live", False)),
+                                is_live=is_live_stream,
                                 source_prefix=src_prefix,
                                 proxy_url=(yt_proxy if (yt_proxy and is_yt_raw) else None),
+                                start_seconds=effective_bridge_start,
                             )
                             found = await wavelink.Playable.search(bridge_url, node=target_node)
                             cands = self._extract_lavalink_candidates(found)
                             playable = cands[0] if cands else None
                             if playable is not None:
                                 used_bridge = True
+                                bridge_applied_offset = effective_bridge_start > 0.0
                                 bridge_src_prefix = src_prefix
                                 bridge_proxy_val = (yt_proxy if (yt_proxy and is_yt_raw) else None)
                             elif src_prefix in ("bili", "sv", "sc", "stream"):
@@ -2610,18 +2633,23 @@ class GuildPlayer:
                                 retry_meta = await self.resolver.get_live_stream(sq, expected_duration=exp_dur)
                                 if retry_meta and retry_meta.get("stream_url"):
                                     stream_meta = retry_meta
+                                    retry_is_live = bool(retry_meta.get("is_live", False))
+                                    retry_start_off = float(next_item.get("start_offset") or retry_meta.get("start_offset") or 0.0)
+                                    retry_bridge_start = retry_start_off if (not retry_is_live and retry_start_off > 0.0) else 0.0
                                     retry_bridge_url = bridge.register_stream(
                                         retry_meta["stream_url"],
                                         http_headers=retry_meta.get("http_headers") or hdrs,
                                         track_id=retry_meta.get("id") or next_item.get("id"),
-                                        is_live=bool(retry_meta.get("is_live", False)),
+                                        is_live=retry_is_live,
                                         source_prefix=src_prefix,
+                                        start_seconds=retry_bridge_start,
                                     )
                                     found = await wavelink.Playable.search(retry_bridge_url, node=target_node)
                                     cands = self._extract_lavalink_candidates(found)
                                     playable = cands[0] if cands else None
                                     if playable is not None:
                                         used_bridge = True
+                                        bridge_applied_offset = retry_bridge_start > 0.0
                                         bridge_src_prefix = src_prefix
                                         bridge_proxy_val = None
                         except Exception:
@@ -2706,6 +2734,7 @@ class GuildPlayer:
             "is_live": bool(getattr(playable, "is_stream", False)) if not used_bridge else bool((stream_meta or {}).get("is_live", False)),
             "start_offset": start_off,
             "_used_bridge": used_bridge,
+            "_bridge_applied_offset": bridge_applied_offset,
             "http_headers": dict((stream_meta or {}).get("http_headers") or {}),
             "_bridge_source_prefix": bridge_src_prefix,
             "_bridge_proxy_url": bridge_proxy_val,
@@ -3104,6 +3133,9 @@ class GuildPlayer:
                     if track_stream.get("_bridge_applied_offset") and start_off > 0.0:
                         self._bridge_time_offset = start_off
                         play_start_ms = 0
+                    elif self._current_used_bridge:
+                        self._bridge_time_offset = 0.0
+                        play_start_ms = 0
                     else:
                         self._bridge_time_offset = 0.0
                         play_start_ms = max(0, int(start_off * 1000))
@@ -3143,7 +3175,7 @@ class GuildPlayer:
                     ):
                         asyncio.create_task(self._apply_background_sponsorblock(str(vid_id), curr_token))
 
-                    if not (next_item.get("_lavalink_http_fallback") and self.panel_message):
+                    if not ((next_item.get("_lavalink_http_fallback") or next_item.get("_is_resumed_segment")) and self.panel_message):
                         asyncio.create_task(self.post_new_panel())
                     status_icon = "⏸️" if start_paused else "🎵"
                     status_text = self._format_voice_status(status_icon, self.current.get("title"))
