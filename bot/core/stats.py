@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import logging
 import os
 import sqlite3
 import threading
@@ -18,6 +19,13 @@ class PlayStatsManager:
             self.db_path = os.path.join(data_dir, "play_stats.db")
         self._lock = threading.Lock()
         self._initialized = False
+        self._last_error_log = 0.0
+
+    def _log_error_throttled(self, msg: str, exc: Exception) -> None:
+        now = time.monotonic()
+        if now - self._last_error_log >= 60.0:
+            self._last_error_log = now
+            logging.getLogger("discord.stats").warning("%s: %s", msg, exc)
 
     def _connect(self) -> sqlite3.Connection:
         parent = os.path.dirname(self.db_path)
@@ -78,17 +86,25 @@ class PlayStatsManager:
         played_at: int,
     ) -> None:
         with self._lock:
-            with contextlib.closing(self._connect()) as conn:
-                with conn:
-                    self._ensure_schema(conn)
-                    conn.execute(
-                        """
-                        INSERT INTO play_history (
-                            guild_id, user_id, track_key, title, uploader, webpage_url, month_key, played_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (guild_id, user_id, track_key, title, uploader, webpage_url, month_key, played_at),
-                    )
+            for attempt in range(2):
+                try:
+                    with contextlib.closing(self._connect()) as conn:
+                        with conn:
+                            self._ensure_schema(conn)
+                            conn.execute(
+                                """
+                                INSERT INTO play_history (
+                                    guild_id, user_id, track_key, title, uploader, webpage_url, month_key, played_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (guild_id, user_id, track_key, title, uploader, webpage_url, month_key, played_at),
+                            )
+                    return
+                except sqlite3.OperationalError as e:
+                    if attempt == 0 and "no such table" in str(e).lower():
+                        self._initialized = False
+                        continue
+                    raise
 
     async def record_play(
         self,
@@ -122,8 +138,8 @@ class PlayStatsManager:
                 m_key,
                 ts,
             )
-        except Exception:
-            pass
+        except Exception as e:
+            self._log_error_throttled("play_stats record_play failed", e)
 
     def _query_top_sync(
         self,
@@ -134,87 +150,94 @@ class PlayStatsManager:
         requester_limit: int,
     ) -> Dict[str, Any]:
         with self._lock:
-            with contextlib.closing(self._connect()) as conn:
-                self._ensure_schema(conn)
-                if scope == "guild_all":
-                    where_sql = "guild_id = ?"
-                    params: tuple[Any, ...] = (int(guild_id),)
-                elif scope == "global_month":
-                    where_sql = "month_key = ?"
-                    params = (month_key,)
-                else:
-                    scope = "guild_month"
-                    where_sql = "guild_id = ? AND month_key = ?"
-                    params = (int(guild_id), month_key)
+            for attempt in range(2):
+                try:
+                    with contextlib.closing(self._connect()) as conn:
+                        self._ensure_schema(conn)
+                        if scope == "guild_all":
+                            where_sql = "guild_id = ?"
+                            params: tuple[Any, ...] = (int(guild_id),)
+                        elif scope == "global_month":
+                            where_sql = "month_key = ?"
+                            params = (month_key,)
+                        else:
+                            scope = "guild_month"
+                            where_sql = "guild_id = ? AND month_key = ?"
+                            params = (int(guild_id), month_key)
 
-                total_row = conn.execute(
-                    f"SELECT COUNT(*) AS cnt FROM play_history WHERE {where_sql}",
-                    params,
-                ).fetchone()
-                total_plays = int(total_row["cnt"] if total_row else 0)
+                        total_row = conn.execute(
+                            f"SELECT COUNT(*) AS cnt FROM play_history WHERE {where_sql}",
+                            params,
+                        ).fetchone()
+                        total_plays = int(total_row["cnt"] if total_row else 0)
 
-                track_rows = conn.execute(
-                    f"""
-                    SELECT
-                        agg.track_key,
-                        agg.play_count,
-                        ph.title,
-                        ph.uploader,
-                        ph.webpage_url
-                    FROM (
-                        SELECT
-                            track_key,
-                            COUNT(*) AS play_count,
-                            MAX(id) AS latest_id,
-                            MAX(played_at) AS last_played
-                        FROM play_history
-                        WHERE {where_sql}
-                        GROUP BY track_key
-                        ORDER BY play_count DESC, last_played DESC
-                        LIMIT ?
-                    ) AS agg
-                    JOIN play_history AS ph ON ph.id = agg.latest_id
-                    ORDER BY agg.play_count DESC, agg.last_played DESC
-                    """,
-                    (*params, int(track_limit)),
-                ).fetchall()
+                        track_rows = conn.execute(
+                            f"""
+                            SELECT
+                                agg.track_key,
+                                agg.play_count,
+                                ph.title,
+                                ph.uploader,
+                                ph.webpage_url
+                            FROM (
+                                SELECT
+                                    track_key,
+                                    COUNT(*) AS play_count,
+                                    MAX(id) AS latest_id,
+                                    MAX(played_at) AS last_played
+                                FROM play_history
+                                WHERE {where_sql}
+                                GROUP BY track_key
+                                ORDER BY play_count DESC, last_played DESC
+                                LIMIT ?
+                            ) AS agg
+                            JOIN play_history AS ph ON ph.id = agg.latest_id
+                            ORDER BY agg.play_count DESC, agg.last_played DESC
+                            """,
+                            (*params, int(track_limit)),
+                        ).fetchall()
 
-                tracks: List[Dict[str, Any]] = [
-                    {
-                        "track_key": row["track_key"],
-                        "count": int(row["play_count"]),
-                        "title": row["title"],
-                        "uploader": row["uploader"],
-                        "webpage_url": row["webpage_url"],
-                    }
-                    for row in track_rows
-                ]
+                        tracks: List[Dict[str, Any]] = [
+                            {
+                                "track_key": row["track_key"],
+                                "count": int(row["play_count"]),
+                                "title": row["title"],
+                                "uploader": row["uploader"],
+                                "webpage_url": row["webpage_url"],
+                            }
+                            for row in track_rows
+                        ]
 
-                requesters: List[Dict[str, Any]] = []
-                if scope in ("guild_month", "guild_all"):
-                    req_rows = conn.execute(
-                        f"""
-                        SELECT user_id, COUNT(*) AS play_count
-                        FROM play_history
-                        WHERE {where_sql} AND user_id > 0
-                        GROUP BY user_id
-                        ORDER BY play_count DESC, MAX(played_at) DESC
-                        LIMIT ?
-                        """,
-                        (*params, int(requester_limit)),
-                    ).fetchall()
-                    requesters = [
-                        {"user_id": int(row["user_id"]), "count": int(row["play_count"])}
-                        for row in req_rows
-                    ]
+                        requesters: List[Dict[str, Any]] = []
+                        if scope in ("guild_month", "guild_all"):
+                            req_rows = conn.execute(
+                                f"""
+                                SELECT user_id, COUNT(*) AS play_count
+                                FROM play_history
+                                WHERE {where_sql} AND user_id > 0
+                                GROUP BY user_id
+                                ORDER BY play_count DESC, MAX(played_at) DESC
+                                LIMIT ?
+                                """,
+                                (*params, int(requester_limit)),
+                            ).fetchall()
+                            requesters = [
+                                {"user_id": int(row["user_id"]), "count": int(row["play_count"])}
+                                for row in req_rows
+                            ]
 
-                return {
-                    "scope": scope,
-                    "month_key": month_key,
-                    "total_plays": total_plays,
-                    "tracks": tracks,
-                    "requesters": requesters,
-                }
+                        return {
+                            "scope": scope,
+                            "month_key": month_key,
+                            "total_plays": total_plays,
+                            "tracks": tracks,
+                            "requesters": requesters,
+                        }
+                except sqlite3.OperationalError as e:
+                    if attempt == 0 and "no such table" in str(e).lower():
+                        self._initialized = False
+                        continue
+                    raise
 
     async def get_top_stats(
         self,
@@ -234,7 +257,8 @@ class PlayStatsManager:
                 track_limit,
                 requester_limit,
             )
-        except Exception:
+        except Exception as e:
+            self._log_error_throttled("play_stats get_top_stats failed", e)
             return {
                 "scope": scope,
                 "month_key": m_key,

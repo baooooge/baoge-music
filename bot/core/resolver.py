@@ -5,6 +5,7 @@ import copy
 import json
 import re
 import gzip
+import zlib
 import time
 import threading
 import secrets
@@ -914,6 +915,7 @@ class UniversalResolver:
             if query in self._meta_cache:
                 cached_time, cached_val = self._meta_cache[query]
                 if now - cached_time < 7200:
+                    self._meta_cache.move_to_end(query)
                     return [dict(x) for x in cached_val]
                 del self._meta_cache[query]
 
@@ -980,6 +982,23 @@ class UniversalResolver:
             async with self._flight_lock:
                 self._in_flight_searches.pop(query, None)
 
+    @staticmethod
+    def _strip_sensitive_headers_on_cross_origin(
+        prev_url: str,
+        next_url: str,
+        headers: Optional[Dict[str, str]],
+    ) -> Optional[Dict[str, str]]:
+        if not headers:
+            return headers
+        p1 = urllib.parse.urlparse(prev_url or "")
+        p2 = urllib.parse.urlparse(next_url or "")
+        origin1 = (p1.scheme.lower(), (p1.hostname or "").lower(), p1.port)
+        origin2 = (p2.scheme.lower(), (p2.hostname or "").lower(), p2.port)
+        if origin1 != origin2:
+            sensitive = {"authorization", "cookie", "proxy-authorization"}
+            return {k: v for k, v in headers.items() if k.lower() not in sensitive}
+        return headers
+
     async def _safe_get_raw(
         self,
         url: str,
@@ -987,15 +1006,17 @@ class UniversalResolver:
         headers: Optional[Dict[str, str]] = None,
         timeout: float = 8.0,
         max_redirects: int = 5,
+        max_bytes: int = 10 * 1024 * 1024,
     ) -> tuple[Optional[int], bytes, str]:
         session = await self.get_session()
         curr = url
+        req_headers = dict(headers) if headers else None
         for _ in range(max(1, max_redirects)):
             if not curr.startswith(("http://", "https://")) or not await self._is_safe_public_url(curr):
                 return None, b"", curr
             async with session.get(
                 curr,
-                headers=headers,
+                headers=req_headers,
                 allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as resp:
@@ -1003,10 +1024,18 @@ class UniversalResolver:
                     loc = resp.headers.get("Location", "")
                     if not loc:
                         return resp.status, b"", curr
-                    curr = urllib.parse.urljoin(curr, loc)
+                    next_url = urllib.parse.urljoin(curr, loc)
+                    req_headers = self._strip_sensitive_headers_on_cross_origin(curr, next_url, req_headers)
+                    curr = next_url
                     continue
-                raw = await resp.read()
-                return resp.status, raw, str(resp.url)
+                chunks: List[bytes] = []
+                total = 0
+                async for chunk in resp.content.iter_chunked(65536):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return None, b"", str(resp.url)
+                    chunks.append(chunk)
+                return resp.status, b"".join(chunks), str(resp.url)
         return None, b"", curr
 
     @staticmethod
@@ -1697,11 +1726,17 @@ class UniversalResolver:
         if not html:
             try:
                 def _fetch_sync():
+                    max_sync_bytes = 10 * 1024 * 1024
                     req = urllib.request.Request(embed_url, headers=spider_headers)
                     with urllib.request.urlopen(req, timeout=6) as sync_resp:
-                        raw = sync_resp.read()
+                        raw = sync_resp.read(max_sync_bytes + 1)
+                        if len(raw) > max_sync_bytes:
+                            return ""
                         if sync_resp.info().get("Content-Encoding") == "gzip":
-                            raw = gzip.decompress(raw)
+                            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                            raw = decomp.decompress(raw, max_sync_bytes)
+                            if decomp.unconsumed_tail:
+                                return ""
                         return raw.decode("utf-8", errors="ignore")
                 html = await asyncio.to_thread(_fetch_sync)
                 self._debug_log(f"Sync fallback fetch succeeded, length={len(html)}")
@@ -3428,6 +3463,7 @@ class UniversalResolver:
             elif cache_key in self._stream_cache:
                 cached_time, cached_val = self._stream_cache[cache_key]
                 if now - cached_time < 3600:
+                    self._stream_cache.move_to_end(cache_key)
                     return dict(cached_val)
                 del self._stream_cache[cache_key]
 
@@ -3709,6 +3745,7 @@ class UniversalResolver:
             if cache_key in self._stream_cache:
                 cached_time, cached_val = self._stream_cache[cache_key]
                 if now - cached_time < 3600:
+                    self._stream_cache.move_to_end(cache_key)
                     return dict(cached_val)
                 del self._stream_cache[cache_key]
 
@@ -4833,7 +4870,9 @@ class UniversalResolver:
                         resp = None
                         if not loc:
                             return None
-                        curr_url = urllib.parse.urljoin(curr_url, loc)
+                        next_url = urllib.parse.urljoin(curr_url, loc)
+                        req_headers = self._strip_sensitive_headers_on_cross_origin(curr_url, next_url, req_headers)
+                        curr_url = next_url
                         continue
                     break
                 if resp is None:

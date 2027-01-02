@@ -1466,7 +1466,9 @@ class GuildPlayer:
             return
         payload_id = getattr(getattr(payload, "track", None), "identifier", None)
         active_id = getattr(self, "_active_playable_id", None)
-        if active_id and payload_id and str(payload_id) != str(active_id):
+        if not active_id:
+            return
+        if payload_id and str(payload_id) != str(active_id):
             return
         if reason in ("load_failed", "loadfailed") or getattr(self, "_last_track_failed", False):
             self._consecutive_lavalink_failures = getattr(self, "_consecutive_lavalink_failures", 0) + 1
@@ -1481,7 +1483,9 @@ class GuildPlayer:
     def handle_lavalink_track_exception(self, payload):
         payload_id = getattr(getattr(payload, "track", None), "identifier", None)
         active_id = getattr(self, "_active_playable_id", None)
-        if active_id and payload_id and str(payload_id) != str(active_id):
+        if not active_id:
+            return
+        if payload_id and str(payload_id) != str(active_id):
             return
         exc = getattr(payload, "exception", None)
         self._last_track_failed = True
@@ -1497,7 +1501,9 @@ class GuildPlayer:
     def handle_lavalink_track_stuck(self, payload):
         payload_id = getattr(getattr(payload, "track", None), "identifier", None)
         active_id = getattr(self, "_active_playable_id", None)
-        if active_id and payload_id and str(payload_id) != str(active_id):
+        if not active_id:
+            return
+        if payload_id and str(payload_id) != str(active_id):
             return
         threshold = getattr(payload, "threshold", 0)
         logging.getLogger("discord.player").warning("Lavalink track stuck (%sms) in guild %s", threshold, self.guild_id)
@@ -2860,6 +2866,8 @@ class GuildPlayer:
                     self.start_ticker()
                     if self.queue:
                         asyncio.create_task(self._pre_resolve_lavalink_next(self.queue[0]))
+                    if not self._active_playable_id:
+                        self._active_playable_id = getattr(getattr(self.voice_client, "current", None), "identifier", None)
                     await self._wait_lavalink_track_finish()
                     self._active_playable_id = None
                     continue

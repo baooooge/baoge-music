@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -75,6 +76,7 @@ class EntitlementManager:
         self.patreon_role_id = _env_int("PATREON_ROLE_ID", DEFAULT_PATREON_ROLE_ID)
         self.server_slots = max(1, _env_int("PATREON_SERVER_SLOTS", 3))
         self._cache: Dict[int, Tuple[float, bool]] = {}
+        self._cache_gen: Dict[int, int] = {}
         self._lock = asyncio.Lock()
         self._file_asyncio_lock = asyncio.Lock()
         self._in_flight: Dict[int, asyncio.Future] = {}
@@ -149,6 +151,7 @@ class EntitlementManager:
             self._recon_task = loop.create_task(self._reconciliation_loop())
 
     def invalidate_user(self, user_id: int):
+        self._cache_gen[user_id] = self._cache_gen.get(user_id, 0) + 1
         self._cache.pop(user_id, None)
 
     async def _reset_player_premium_features(
@@ -330,6 +333,7 @@ class EntitlementManager:
 
                 if not hasattr(self.bot, "players") or self._is_gating_disabled():
                     continue
+                revoked_users: set[int] = set()
                 for guild_id, player in list(self.bot.players.items()):
                     if await self.is_guild_premium(guild_id):
                         continue
@@ -338,25 +342,27 @@ class EntitlementManager:
                         if not target_247:
                             await self._reset_player_premium_features(guild_id, player, reset_247=True, reset_eq=False, reset_filter=False)
                         elif await self._check_patron_status(target_247) is False:
-                            await self.handle_patron_revocation(target_247)
+                            revoked_users.add(target_247)
 
                     target_eq = getattr(player, "eq_enabled_by", None)
                     if player.current_eq != "flat":
                         if not target_eq:
                             await self._reset_player_premium_features(guild_id, player, reset_247=False, reset_eq=True, reset_filter=False)
                         elif await self._check_patron_status(target_eq) is False:
-                            await self.handle_patron_revocation(target_eq)
+                            revoked_users.add(target_eq)
 
                     target_flt = getattr(player, "filter_enabled_by", None)
                     if getattr(player, "current_filter", "off") != "off":
                         if not target_flt:
                             await self._reset_player_premium_features(guild_id, player, reset_247=False, reset_eq=False, reset_filter=True)
                         elif await self._check_patron_status(target_flt) is False:
-                            await self.handle_patron_revocation(target_flt)
+                            revoked_users.add(target_flt)
+                for uid in revoked_users:
+                    await self.handle_patron_revocation(uid)
             except asyncio.CancelledError:
                 break
             except Exception:
-                pass
+                logging.getLogger("discord.entitlement").exception("Entitlement reconciliation loop error")
 
     async def _check_patron_status(self, user_id: int) -> Optional[bool]:
         if self._is_gating_disabled():
@@ -382,6 +388,7 @@ class EntitlementManager:
         if not is_owner:
             return await asyncio.shield(fut)
 
+        start_gen = self._cache_gen.get(user_id, 0)
         result: Optional[bool] = None
         try:
             guild = self.bot.get_guild(self.support_guild_id)
@@ -389,7 +396,8 @@ class EntitlementManager:
                 try:
                     guild = await self.bot.fetch_guild(self.support_guild_id)
                 except discord.NotFound:
-                    self._cache[user_id] = (now, False)
+                    if self._cache_gen.get(user_id, 0) == start_gen:
+                        self._cache[user_id] = (now, False)
                     result = False
                     if not fut.done():
                         fut.set_result(False)
@@ -405,7 +413,8 @@ class EntitlementManager:
                 try:
                     member = await guild.fetch_member(user_id)
                 except discord.NotFound:
-                    self._cache[user_id] = (now, False)
+                    if self._cache_gen.get(user_id, 0) == start_gen:
+                        self._cache[user_id] = (now, False)
                     result = False
                     if not fut.done():
                         fut.set_result(False)
@@ -417,9 +426,10 @@ class EntitlementManager:
                     return fallback
 
             is_eligible = self._has_patron_role(member)
-            self._cache[user_id] = (now, is_eligible)
-            if len(self._cache) > 10000:
-                self._cache.pop(next(iter(self._cache)), None)
+            if self._cache_gen.get(user_id, 0) == start_gen:
+                self._cache[user_id] = (now, is_eligible)
+                if len(self._cache) > 10000:
+                    self._cache.pop(next(iter(self._cache)), None)
 
             result = is_eligible
             if not fut.done():
